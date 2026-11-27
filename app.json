@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "AI Code Doctor",
+    "slug": "ai-code-doctor",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "aicodedoctor",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.aicodedoctor.app"
+    },
+    "android": {
+      "package": "com.aicodedoctor.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B0F17"
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
+    "extra": {
+      "siteUrl": "https://ais-pre-hpvmzfl52l5a2x27lrh7g5-942481318797.europe-west2.run.app"
+    }
+  }
+}

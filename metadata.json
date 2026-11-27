@@ -1,0 +1,8 @@
+{
+  "name": "Remix AI Code Doctor",
+  "description": "AI-powered full-project code analysis, security auditing, precise line-level bug localization, and verified auto-fix platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

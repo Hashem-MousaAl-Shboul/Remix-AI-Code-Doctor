@@ -1,0 +1,36 @@
+{
+  "cli": {
+    "version": ">= 13.2.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_SITE_URL": "https://ais-pre-hpvmzfl52l5a2x27lrh7g5-942481318797.europe-west2.run.app"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_SITE_URL": "https://ais-pre-hpvmzfl52l5a2x27lrh7g5-942481318797.europe-west2.run.app"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_SITE_URL": "https://ais-pre-hpvmzfl52l5a2x27lrh7g5-942481318797.europe-west2.run.app"
+      }
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}

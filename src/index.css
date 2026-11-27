@@ -1,0 +1,87 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #0b0f17;
+    color: #f1f5f9;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Monaco editor line decorations for detected issues */
+.acd-issue-line-critical {
+  background: rgba(220, 38, 38, 0.16) !important;
+}
+.acd-issue-line-high {
+  background: rgba(234, 88, 12, 0.14) !important;
+}
+.acd-issue-line-medium {
+  background: rgba(217, 119, 6, 0.12) !important;
+}
+.acd-issue-line-low {
+  background: rgba(59, 130, 246, 0.1) !important;
+}
+.acd-issue-glyph-critical {
+  background-color: #dc2626;
+  border-radius: 2px;
+  width: 4px !important;
+  margin-left: 4px;
+}
+.acd-issue-glyph-high {
+  background-color: #ea580c;
+  border-radius: 2px;
+  width: 4px !important;
+  margin-left: 4px;
+}
+.acd-issue-glyph-medium {
+  background-color: #d97706;
+  border-radius: 2px;
+  width: 4px !important;
+  margin-left: 4px;
+}
+.acd-issue-glyph-low {
+  background-color: #3b82f6;
+  border-radius: 2px;
+  width: 4px !important;
+  margin-left: 4px;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0f17;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+}
