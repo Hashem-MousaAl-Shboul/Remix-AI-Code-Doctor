@@ -1,12 +1,14 @@
 import { DiffEditor } from '@monaco-editor/react';
-import { AlertTriangle, Check, CheckCircle2, Loader2, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Loader2, RotateCcw, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { UI_TEXT, type Lang } from '../i18n/translations';
 import type { PatchRecord, ProjectSummary } from '../types/project';
+import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 
 interface AutoFixViewProps {
   project: ProjectSummary | null;
   lang: Lang;
+  isUploading?: boolean;
   activePatchId: string | null;
   busyPatchId: string | null;
   onSelectPatch: (id: string) => void;
@@ -14,7 +16,10 @@ interface AutoFixViewProps {
   onApproveAllPending: () => void;
   onRollback: (patchId: string) => void;
   onReject: (patchId: string) => void;
+  onDeletePatch?: (patchId: string) => void;
+  onClearPatches?: (scope?: 'inactive' | 'all') => void;
   onNavigateUpload: () => void;
+  onLoadSample?: () => void;
 }
 
 function mapPathToLanguage(path: string): string {
@@ -32,6 +37,7 @@ function mapPathToLanguage(path: string): string {
 export function AutoFixView({
   project,
   lang,
+  isUploading,
   activePatchId,
   busyPatchId,
   onSelectPatch,
@@ -39,29 +45,30 @@ export function AutoFixView({
   onApproveAllPending,
   onRollback,
   onReject,
+  onDeletePatch,
+  onClearPatches,
   onNavigateUpload,
+  onLoadSample,
 }: AutoFixViewProps) {
   const t = UI_TEXT[lang];
   const [inlineDiff, setInlineDiff] = useState(false);
+  const [confirmClearPatches, setConfirmClearPatches] = useState(false);
+  const [confirmDeletePatchId, setConfirmDeletePatchId] = useState<string | null>(null);
 
   if (!project) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-10 text-center space-y-4">
-        <p className="text-sm text-slate-400">{t.analysis.noProject}</p>
-        <button
-          type="button"
-          onClick={onNavigateUpload}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white cursor-pointer"
-        >
-          {t.actions.newProject}
-        </button>
-      </div>
+      <EmptyWorkspaceState
+        lang={lang}
+        onNavigateUpload={onNavigateUpload}
+        onLoadSample={onLoadSample}
+        isUploading={isUploading}
+      />
     );
   }
 
   if (project.patches.length === 0) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-10 text-center space-y-2">
+      <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-10 text-center space-y-2">
         <h2 className="text-base font-semibold text-slate-200">{t.autofix.title}</h2>
         <p className="text-sm text-slate-400 max-w-xl mx-auto">{t.autofix.noPatches}</p>
       </div>
@@ -72,6 +79,7 @@ export function AutoFixView({
     project.patches.find((p) => p.id === activePatchId) ?? project.patches[0];
   const isBusy = busyPatchId === activePatch.id || busyPatchId === 'ALL';
   const pendingCount = project.patches.filter((p) => p.status === 'pending').length;
+  const inactiveCount = project.patches.filter((p) => p.status !== 'pending').length;
 
   return (
     <div className="space-y-4">
@@ -100,7 +108,7 @@ export function AutoFixView({
           <button
             type="button"
             onClick={() => setInlineDiff((v) => !v)}
-            className="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            className="px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-medium text-slate-200 transition-colors duration-150 cursor-pointer whitespace-nowrap"
           >
             {inlineDiff
               ? lang === 'ar'
@@ -110,12 +118,48 @@ export function AutoFixView({
               ? 'عرض المقارنة المدمجة'
               : 'Inline Diff'}
           </button>
+
+          {onClearPatches && (
+            confirmClearPatches ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={Boolean(busyPatchId)}
+                  onClick={() => {
+                    setConfirmClearPatches(false);
+                    onClearPatches(inactiveCount > 0 ? 'inactive' : 'all');
+                  }}
+                  className="px-2.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                >
+                  {t.savedProjects.confirmDelete}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearPatches(false)}
+                  className="px-2.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-300 whitespace-nowrap cursor-pointer"
+                >
+                  {t.savedProjects.cancelDelete}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={Boolean(busyPatchId)}
+                onClick={() => setConfirmClearPatches(true)}
+                title={t.actions.cleanPatches}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 disabled:opacity-50 text-xs font-medium text-slate-300 transition-colors duration-150 cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t.actions.cleanPatches}</span>
+              </button>
+            )
+          )}
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Patch History Queue */}
-        <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-[#111827] divide-y divide-slate-800/80 max-h-[680px] overflow-y-auto">
+        <div className="lg:col-span-3 rounded-xl border border-slate-800/90 bg-[#0F1624] divide-y divide-slate-800/80 max-h-[680px] overflow-y-auto">
           {project.patches.map((p) => {
             const selected = p.id === activePatch.id;
             return (
@@ -123,8 +167,8 @@ export function AutoFixView({
                 key={p.id}
                 type="button"
                 onClick={() => onSelectPatch(p.id)}
-                className={`w-full text-start p-3.5 space-y-1.5 transition-colors cursor-pointer ${
-                  selected ? 'bg-blue-950/35' : 'hover:bg-slate-800/40'
+                className={`w-full text-start p-3.5 space-y-1.5 transition-colors duration-150 cursor-pointer ${
+                  selected ? 'bg-blue-950/35' : 'hover:bg-slate-800/35'
                 }`}
               >
                 <div className="text-xs font-mono text-blue-400 truncate">{p.filePath}</div>
@@ -151,11 +195,11 @@ export function AutoFixView({
 
         {/* Diff & Approval Workspace */}
         <div className="lg:col-span-9 space-y-4">
-          <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/90 pb-4">
               <div className="space-y-1">
                 <div className="text-sm font-mono text-slate-100">{activePatch.filePath}</div>
-                <div className="text-xs text-slate-400">
+                <div className="text-xs text-slate-400 tabular-nums">
                   {t.autofix.statusLabels[activePatch.status]} · {activePatch.issueIds.length}{' '}
                   {lang === 'ar' ? 'مشكلة مستهدفة' : 'targeted issue(s)'}
                 </div>
@@ -168,7 +212,7 @@ export function AutoFixView({
                       type="button"
                       disabled={isBusy}
                       onClick={() => onReject(activePatch.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-300 cursor-pointer whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-slate-300 transition-colors duration-150 cursor-pointer whitespace-nowrap"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>{t.actions.rejectPatch}</span>
@@ -177,7 +221,7 @@ export function AutoFixView({
                       type="button"
                       disabled={isBusy}
                       onClick={() => onApproveApply(activePatch.id)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
                     >
                       {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                       <span>{t.actions.approveApply}</span>
@@ -190,7 +234,7 @@ export function AutoFixView({
                     type="button"
                     disabled={isBusy}
                     onClick={() => onRollback(activePatch.id)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-700/70 bg-amber-950/40 hover:bg-amber-900/50 disabled:opacity-50 text-xs font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-700/60 bg-amber-950/35 hover:bg-amber-900/45 disabled:opacity-50 text-xs font-medium text-amber-200 transition-colors duration-150 cursor-pointer whitespace-nowrap"
                   >
                     {isBusy ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -199,6 +243,42 @@ export function AutoFixView({
                     )}
                     <span>{t.actions.rollback}</span>
                   </button>
+                )}
+
+                {onDeletePatch && (
+                  confirmDeletePatchId === activePatch.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setConfirmDeletePatchId(null);
+                          onDeletePatch(activePatch.id);
+                        }}
+                        className="px-2.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                      >
+                        {t.savedProjects.confirmDelete}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeletePatchId(null)}
+                        className="px-2.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-300 whitespace-nowrap cursor-pointer"
+                      >
+                        {t.savedProjects.cancelDelete}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmDeletePatchId(activePatch.id)}
+                      title={t.actions.deletePatch}
+                      aria-label={t.actions.deletePatch}
+                      className="p-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 disabled:opacity-50 text-slate-400 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -243,8 +323,8 @@ export function AutoFixView({
           </div>
 
           {/* Monaco Side-by-Side Diff Editor */}
-          <div className="rounded-xl border border-slate-800 bg-[#111827] overflow-hidden">
-            <div className="px-4 py-2 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between text-xs text-slate-400">
+          <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] overflow-hidden">
+            <div className="px-4 py-2 border-b border-slate-800/90 bg-[#0D131F] flex items-center justify-between text-xs text-slate-400">
               <span>{lang === 'ar' ? 'الكود الأصلي' : 'Original Code'}</span>
               <span>{lang === 'ar' ? 'الكود المقترح بعد الإصلاح' : 'Proposed Fixed Code'}</span>
             </div>

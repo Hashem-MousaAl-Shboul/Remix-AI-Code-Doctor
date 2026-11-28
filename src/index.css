@@ -10,19 +10,37 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #0b0f17;
+    background-color: #090d16;
     color: #f1f5f9;
+    letter-spacing: 0.005em;
   }
 
   code,
   pre,
   .font-mono {
     font-family: var(--font-mono);
+    letter-spacing: 0;
+  }
+
+  :focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 2px;
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Monaco editor line decorations for detected issues */

@@ -18,6 +18,7 @@ import { DEFAULT_IGNORED_DIRS } from './security.ts';
 
 export interface ProjectSession {
   id: string;
+  savedProjectId?: string;
   workspaceToken: string;
   name: string;
   uploadType: 'zip' | 'files';
@@ -48,6 +49,7 @@ export interface ProjectSession {
 
 interface SerializedProjectSession {
   id: string;
+  savedProjectId?: string;
   workspaceToken: string;
   name: string;
   uploadType: 'zip' | 'files';
@@ -79,12 +81,7 @@ interface SerializedProjectSession {
 const WORKSPACES_ROOT = path.resolve(process.cwd(), '.acd-workspaces');
 const sessions = new Map<string, ProjectSession>();
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours retention policy
-
-function ensureWorkspacesRoot(): void {
-  if (!fs.existsSync(WORKSPACES_ROOT)) {
-    fs.mkdirSync(WORKSPACES_ROOT, { recursive: true });
-  }
-}
+const MAX_ACTIVE_SESSIONS = 100;
 
 function getSafeSessionDir(sessionId: string): string | null {
   if (!/^proj_[a-f0-9]+$/.test(sessionId)) return null;
@@ -93,50 +90,71 @@ function getSafeSessionDir(sessionId: string): string | null {
   return resolved;
 }
 
-function writeSessionToDisk(session: ProjectSession): void {
+const pendingDiskWrites = new Set<string>();
+const activeDiskWrites = new Set<string>();
+
+async function flushSessionToDisk(session: ProjectSession): Promise<void> {
+  const dir = getSafeSessionDir(session.id);
+  if (!dir) return;
+
+  if (activeDiskWrites.has(session.id)) {
+    pendingDiskWrites.add(session.id);
+    return;
+  }
+
+  activeDiskWrites.add(session.id);
   try {
-    ensureWorkspacesRoot();
-    const dir = getSafeSessionDir(session.id);
-    if (!dir) return;
-    fs.mkdirSync(dir, { recursive: true });
+    do {
+      pendingDiskWrites.delete(session.id);
+      if (!sessions.has(session.id)) break;
 
-    const payload: SerializedProjectSession = {
-      id: session.id,
-      workspaceToken: session.workspaceToken,
-      name: session.name,
-      uploadType: session.uploadType,
-      totalSize: session.totalSize,
-      createdAt: session.createdAt,
-      lastAccessedAt: session.lastAccessedAt,
-      languages: session.languages,
-      frameworks: session.frameworks,
-      ignoredDirsMatched: session.ignoredDirsMatched,
-      secretWarnings: session.secretWarnings,
-      skippedFiles: session.skippedFiles,
-      stage: session.stage,
-      progress: session.progress,
-      stageMessage: session.stageMessage,
-      stageMessageAr: session.stageMessageAr,
-      errorMessage: session.errorMessage,
-      aiAvailable: session.aiAvailable,
-      aiWarning: session.aiWarning,
-      settings: session.settings,
-      originalFiles: Array.from(session.originalFiles.entries()),
-      workingFiles: Array.from(session.workingFiles.entries()),
-      fileTree: session.fileTree,
-      dependencies: session.dependencies,
-      issues: session.issues,
-      patches: session.patches,
-      auditLog: session.auditLog,
-    };
+      await fs.promises.mkdir(WORKSPACES_ROOT, { recursive: true, mode: 0o700 });
+      await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+      const payload: SerializedProjectSession = {
+        id: session.id,
+        savedProjectId: session.savedProjectId,
+        workspaceToken: session.workspaceToken,
+        name: session.name,
+        uploadType: session.uploadType,
+        totalSize: session.totalSize,
+        createdAt: session.createdAt,
+        lastAccessedAt: session.lastAccessedAt,
+        languages: session.languages,
+        frameworks: session.frameworks,
+        ignoredDirsMatched: session.ignoredDirsMatched,
+        secretWarnings: session.secretWarnings,
+        skippedFiles: session.skippedFiles,
+        stage: session.stage,
+        progress: session.progress,
+        stageMessage: session.stageMessage,
+        stageMessageAr: session.stageMessageAr,
+        errorMessage: session.errorMessage,
+        aiAvailable: session.aiAvailable,
+        aiWarning: session.aiWarning,
+        settings: session.settings,
+        originalFiles: Array.from(session.originalFiles.entries()),
+        workingFiles: Array.from(session.workingFiles.entries()),
+        fileTree: session.fileTree,
+        dependencies: session.dependencies,
+        issues: session.issues,
+        patches: session.patches,
+        auditLog: session.auditLog,
+      };
 
-    const targetFile = path.join(dir, 'session.json');
-    const tmpFile = path.join(dir, `session.tmp.${process.pid}.json`);
-    fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
-    fs.renameSync(tmpFile, targetFile);
+      const targetFile = path.join(dir, 'session.json');
+      const tmpFile = path.join(dir, `session.tmp.${process.pid}.json`);
+      await fs.promises.writeFile(tmpFile, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      await fs.promises.rename(tmpFile, targetFile);
+    } while (pendingDiskWrites.has(session.id));
   } catch {
     // Non-fatal disk sync failure; keep in-memory copy intact
+  } finally {
+    activeDiskWrites.delete(session.id);
   }
+}
+
+function writeSessionToDisk(session: ProjectSession): void {
+  void flushSessionToDisk(session);
 }
 
 function loadSessionFromDisk(sessionId: string): ProjectSession | undefined {
@@ -148,6 +166,14 @@ function loadSessionFromDisk(sessionId: string): ProjectSession | undefined {
 
     const raw = fs.readFileSync(targetFile, 'utf8');
     const parsed = JSON.parse(raw) as SerializedProjectSession;
+    if (
+      !parsed ||
+      parsed.id !== sessionId ||
+      typeof parsed.workspaceToken !== 'string' ||
+      parsed.workspaceToken.length < 32
+    ) {
+      return undefined;
+    }
     if (Date.now() - parsed.lastAccessedAt > SESSION_TTL_MS) {
       fs.rmSync(dir, { recursive: true, force: true });
       return undefined;
@@ -210,6 +236,19 @@ export function createDefaultSettings(): AnalysisSettings {
 }
 
 export function saveSession(session: ProjectSession): void {
+  if (!sessions.has(session.id) && sessions.size >= MAX_ACTIVE_SESSIONS) {
+    let oldestId: string | null = null;
+    let oldestTime = Infinity;
+    for (const [id, existing] of sessions.entries()) {
+      if (existing.lastAccessedAt < oldestTime) {
+        oldestTime = existing.lastAccessedAt;
+        oldestId = id;
+      }
+    }
+    if (oldestId) {
+      deleteSession(oldestId);
+    }
+  }
   session.lastAccessedAt = Date.now();
   sessions.set(session.id, session);
   writeSessionToDisk(session);
@@ -231,7 +270,12 @@ export function getSession(id: string): ProjectSession | undefined {
   return session;
 }
 
+export function getActiveSessionCount(): number {
+  return sessions.size;
+}
+
 export function deleteSession(id: string): boolean {
+  pendingDiskWrites.delete(id);
   const deleted = sessions.delete(id);
   const dir = getSafeSessionDir(id);
   if (dir && fs.existsSync(dir)) {
@@ -298,6 +342,7 @@ export function toProjectSummary(session: ProjectSession, includeToken = false):
 
   return {
     id: session.id,
+    savedProjectId: session.savedProjectId,
     ...(includeToken ? { workspaceToken: session.workspaceToken } : {}),
     name: session.name,
     uploadType: session.uploadType,

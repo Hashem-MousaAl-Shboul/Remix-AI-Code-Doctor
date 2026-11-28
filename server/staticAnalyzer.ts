@@ -3,15 +3,38 @@ import { builtinModules } from 'node:module';
 import { parse as babelParse } from '@babel/parser';
 import { transformSync as esbuildTransformSync } from 'esbuild';
 import type { CodeIssue, DependencyEdge, ProjectFile } from '../src/types/project.ts';
-import { resolveModulePath } from './projectParser.ts';
+import {
+  getTsconfigPathAliases,
+  isLocalModuleSpecifier,
+  resolveModulePath,
+  stripJsonCommentsAndTrailingCommas,
+} from './projectParser.ts';
 
 const NODE_BUILTINS = new Set([
   ...builtinModules,
   ...builtinModules.map((m) => `node:${m}`),
+  'node:test',
+  'node:sqlite',
 ]);
 
-function getLineText(content: string, lineOneBased: number): string {
-  const lines = content.split(/\r?\n/);
+interface CachedCompileAnalysis {
+  ast: any | null;
+  exports: { named: Set<string>; hasDefault: boolean; isCommonJs: boolean } | null;
+  syntaxError?: { line: number; column?: number; message: string };
+  buildErrors: { line: number; column?: number; text: string }[];
+}
+
+const fileCompileCache = new Map<string, CachedCompileAnalysis>();
+const MAX_COMPILE_CACHE_SIZE = 1500;
+
+function getLineText(content: string, lineOneBased: number, linesCache?: Map<string, string[]>): string {
+  let lines = linesCache?.get(content);
+  if (!lines) {
+    lines = content.split(/\r?\n/);
+    if (linesCache && linesCache.size < 600) {
+      linesCache.set(content, lines);
+    }
+  }
   const idx = Math.max(0, Math.min(lines.length - 1, lineOneBased - 1));
   return (lines[idx] ?? '').trimEnd();
 }
@@ -46,7 +69,63 @@ function getPackageRootName(spec: string): string {
   return spec.split('/')[0];
 }
 
-function collectAstExports(programBody: any[]): { named: Set<string>; hasDefault: boolean } {
+function collectPatternIdentifiers(pattern: any, target: Set<string>): void {
+  if (!pattern || typeof pattern !== 'object') return;
+  if (pattern.type === 'Identifier' && pattern.name) {
+    target.add(pattern.name);
+  } else if (pattern.type === 'ObjectPattern' && Array.isArray(pattern.properties)) {
+    for (const prop of pattern.properties) {
+      if (prop.type === 'RestElement') {
+        collectPatternIdentifiers(prop.argument, target);
+      } else {
+        collectPatternIdentifiers(prop.value, target);
+      }
+    }
+  } else if (pattern.type === 'ArrayPattern' && Array.isArray(pattern.elements)) {
+    for (const el of pattern.elements) {
+      collectPatternIdentifiers(el, target);
+    }
+  } else if (pattern.type === 'AssignmentPattern') {
+    collectPatternIdentifiers(pattern.left, target);
+  } else if (pattern.type === 'RestElement') {
+    collectPatternIdentifiers(pattern.argument, target);
+  }
+}
+
+function detectCommonJsExports(node: any): boolean {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'AssignmentExpression' && node.left?.type === 'MemberExpression') {
+    const obj = node.left.object;
+    const prop = node.left.property;
+    if (obj?.type === 'Identifier' && obj.name === 'module' && prop?.type === 'Identifier' && prop.name === 'exports') {
+      return true;
+    }
+    if (obj?.type === 'Identifier' && obj.name === 'exports') {
+      return true;
+    }
+    if (
+      obj?.type === 'MemberExpression' &&
+      obj.object?.type === 'Identifier' &&
+      obj.object.name === 'module' &&
+      obj.property?.type === 'Identifier' &&
+      obj.property.name === 'exports'
+    ) {
+      return true;
+    }
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'loc' || key === 'start' || key === 'end' || key === 'extra') continue;
+    const val = node[key];
+    if (Array.isArray(val)) {
+      if (val.some((c) => detectCommonJsExports(c))) return true;
+    } else if (val && typeof val.type === 'string') {
+      if (detectCommonJsExports(val)) return true;
+    }
+  }
+  return false;
+}
+
+function collectAstExports(programBody: any[]): { named: Set<string>; hasDefault: boolean; isCommonJs: boolean } {
   const named = new Set<string>();
   let hasDefault = false;
 
@@ -62,6 +141,9 @@ function collectAstExports(programBody: any[]): { named: Set<string>; hasDefault
             named.add(spec.exported.name);
             if (spec.exported.name === 'default') hasDefault = true;
           }
+          if (spec.type === 'ExportNamespaceSpecifier' && spec.exported?.name) {
+            named.add(spec.exported.name);
+          }
         }
       }
       if (stmt.declaration) {
@@ -71,28 +153,45 @@ function collectAstExports(programBody: any[]): { named: Set<string>; hasDefault
             decl.type === 'ClassDeclaration' ||
             decl.type === 'TSInterfaceDeclaration' ||
             decl.type === 'TSTypeAliasDeclaration' ||
-            decl.type === 'TSEnumDeclaration') &&
+            decl.type === 'TSEnumDeclaration' ||
+            decl.type === 'TSModuleDeclaration') &&
           decl.id?.name
         ) {
           named.add(decl.id.name);
         } else if (decl.type === 'VariableDeclaration' && Array.isArray(decl.declarations)) {
           for (const d of decl.declarations) {
-            if (d.id?.type === 'Identifier' && d.id.name) {
-              named.add(d.id.name);
-            }
+            collectPatternIdentifiers(d.id, named);
           }
         }
       }
     }
   }
 
-  return { named, hasDefault };
+  const isCommonJs = !hasDefault && named.size === 0 && programBody.some((stmt) => detectCommonJsExports(stmt));
+
+  return { named, hasDefault, isCommonJs };
 }
 
 function findLineNumber(content: string, needle: string): number {
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].includes(needle)) return i + 1;
+  }
+  return 1;
+}
+
+function extractJsonErrorLine(content: string, msg: string): number {
+  const lineMatch = msg.match(/\bline\s+(\d+)/i);
+  if (lineMatch) {
+    const parsedLine = Number(lineMatch[1]);
+    if (!Number.isNaN(parsedLine) && parsedLine >= 1) return parsedLine;
+  }
+  const posMatch = msg.match(/\bposition\s+(\d+)/i);
+  if (posMatch) {
+    const pos = Number(posMatch[1]);
+    if (!Number.isNaN(pos) && pos >= 0) {
+      return content.slice(0, pos).split(/\r?\n/).length;
+    }
   }
   return 1;
 }
@@ -126,39 +225,35 @@ export function runStaticAnalysis(
   }
   const getRelated = (filePath: string) => Array.from(relatedMap.get(filePath) ?? []).slice(0, 6);
 
-  // 1. Validate JSON files
+  // 1. Validate JSON & JSONC (tsconfig/jsconfig) files
   for (const file of files.values()) {
-    if (file.path.endsWith('.json') && !file.path.endsWith('tsconfig.json')) {
-      try {
-        JSON.parse(file.content);
-      } catch (err: any) {
-        const msg = String(err?.message ?? 'Invalid JSON');
-        const posMatch = msg.match(/position\s+(\d+)/i);
-        let line = 1;
-        if (posMatch) {
-          const pos = Number(posMatch[1]);
-          line = file.content.slice(0, pos).split(/\r?\n/).length;
-        }
-        addIssue({
-          title: `Invalid JSON syntax in ${file.name}`,
-          titleAr: `خطأ في صيغة JSON داخل الملف ${file.name}`,
-          category: 'syntax',
-          severity: 'critical',
-          confidence: 'confirmed',
-          source: 'static',
-          fileName: file.name,
-          filePath: file.path,
-          line,
-          codeSnippet: getLineText(file.content, line),
-          cause: `JSON parser failed: ${msg}`,
-          causeAr: `فشل محلل JSON في قراءة الملف: ${msg}`,
-          impact: 'Project configuration cannot be parsed, causing build or startup failure.',
-          impactAr: 'لا يمكن قراءة إعدادات المشروع مما يؤدي إلى فشل البناء والتشغيل.',
-          suggestedFix: 'Fix trailing commas, missing quotes, or unclosed braces in the JSON file.',
-          suggestedFixAr: 'قم بإصلاح الفواصل الزائدة أو علامات التنصيص المفقودة أو الأقواس غير المغلقة.',
-          relatedFiles: [],
-        });
-      }
+    if (!file.path.endsWith('.json')) continue;
+    const isJsonc = /(^|\/)(tsconfig|jsconfig)(\.[^/]+)?\.json$/i.test(file.path);
+    try {
+      const textToParse = isJsonc ? stripJsonCommentsAndTrailingCommas(file.content) : file.content;
+      JSON.parse(textToParse);
+    } catch (err: any) {
+      const msg = String(err?.message ?? 'Invalid JSON');
+      const line = extractJsonErrorLine(file.content, msg);
+      addIssue({
+        title: `Invalid JSON syntax in ${file.name}`,
+        titleAr: `خطأ في صيغة JSON داخل الملف ${file.name}`,
+        category: 'syntax',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static',
+        fileName: file.name,
+        filePath: file.path,
+        line,
+        codeSnippet: getLineText(file.content, line),
+        cause: `JSON parser failed: ${msg}`,
+        causeAr: `فشل محلل JSON في قراءة الملف: ${msg}`,
+        impact: 'Project configuration cannot be parsed, causing build or startup failure.',
+        impactAr: 'لا يمكن قراءة إعدادات المشروع مما يؤدي إلى فشل البناء والتشغيل.',
+        suggestedFix: 'Fix trailing commas, missing quotes, or unclosed braces in the JSON file.',
+        suggestedFixAr: 'قم بإصلاح الفواصل الزائدة أو علامات التنصيص المفقودة أو الأقواس غير المغلقة.',
+        relatedFiles: [],
+      });
     }
   }
 
@@ -168,9 +263,9 @@ export function runStaticAnalysis(
   if (pkgJson && pkgFile) {
     const deps = { ...(pkgJson.dependencies ?? {}), ...(pkgJson.devDependencies ?? {}) };
     if (deps.react && deps['react-dom']) {
-      const rMajor = String(deps.react).replace(/[\^~>=<]/g, '').split('.')[0];
-      const rdMajor = String(deps['react-dom']).replace(/[\^~>=<]/g, '').split('.')[0];
-      if (rMajor && rdMajor && rMajor !== rdMajor) {
+      const rMajor = String(deps.react).replace(/^[\^~>=<=\s]+/, '').split('.')[0];
+      const rdMajor = String(deps['react-dom']).replace(/^[\^~>=<=\s]+/, '').split('.')[0];
+      if (/^\d+$/.test(rMajor) && /^\d+$/.test(rdMajor) && rMajor !== rdMajor) {
         const line = findLineNumber(pkgFile.content, '"react-dom"');
         addIssue({
           title: `React (${deps.react}) and react-dom (${deps['react-dom']}) major version mismatch`,
@@ -299,8 +394,9 @@ export function runStaticAnalysis(
   if (expoConfigFile) {
     try {
       const parsedExpo = JSON.parse(expoConfigFile.content);
+      const isExpoProject = Boolean(parsedExpo?.expo || easFile || expoJsonFile || declaredPackages.has('expo'));
       const expo = parsedExpo?.expo ?? parsedExpo;
-      if (expo && typeof expo === 'object') {
+      if (isExpoProject && expo && typeof expo === 'object') {
         if (!expo.slug || typeof expo.slug !== 'string' || !/^[a-z0-9-]+$/.test(expo.slug)) {
           const line = findLineNumber(expoConfigFile.content, '"slug"');
           addIssue({
@@ -324,11 +420,11 @@ export function runStaticAnalysis(
           });
         }
 
-        if (easFile && !expo.android?.package) {
-          const line = findLineNumber(expoConfigFile.content, '"expo"');
+        if (easFile && (!expo.android?.package || !/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/i.test(String(expo.android.package)))) {
+          const line = findLineNumber(expoConfigFile.content, '"android"');
           addIssue({
-            title: `Missing "expo.android.package" in ${expoConfigFile.name} with eas.json present`,
-            titleAr: `غياب "expo.android.package" في ${expoConfigFile.name} مع وجود eas.json`,
+            title: `Invalid or missing "expo.android.package" in ${expoConfigFile.name} with eas.json present`,
+            titleAr: `قيمة "expo.android.package" مفقودة أو غير صالحة في ${expoConfigFile.name}`,
             category: 'build',
             severity: 'high',
             confidence: 'confirmed',
@@ -337,11 +433,11 @@ export function runStaticAnalysis(
             filePath: expoConfigFile.path,
             line,
             codeSnippet: getLineText(expoConfigFile.content, line),
-            cause: 'EAS Android builds require an explicit reverse-domain "android.package" identifier.',
-            causeAr: 'يتطلب بناء أندرويد عبر EAS تحديد معرف الحزمة android.package مثل com.company.app.',
-            impact: 'Android EAS build cannot generate an APK or AAB without a package identifier.',
-            impactAr: 'لن يتمكن EAS من بناء ملف APK أو AAB لأندرويد بدون معرف الحزمة.',
-            suggestedFix: 'Add "android": { "package": "com.example.myapp" } inside "expo".',
+            cause: 'EAS Android builds require a valid reverse-domain "android.package" identifier (e.g. com.company.app).',
+            causeAr: 'يتطلب بناء أندرويد عبر EAS تحديد معرف حزمة android.package صالح مثل com.company.app.',
+            impact: 'Android EAS build cannot generate an APK or AAB without a valid package identifier.',
+            impactAr: 'لن يتمكن EAS من بناء ملف APK أو AAB لأندرويد بدون معرف الحزمة الصحيح.',
+            suggestedFix: 'Set "android": { "package": "com.example.myapp" } inside "expo".',
             suggestedFixAr: 'أضف "android": { "package": "com.example.myapp" } داخل كائن expo.',
             relatedFiles: ['eas.json'],
           });
@@ -376,35 +472,82 @@ export function runStaticAnalysis(
     }
   }
 
-  // 3. Parse TS/TSX/JS/JSX files with @babel/parser AST + esbuild compilation check
+  // 3. Parse TS/TSX/JS/JSX files with @babel/parser AST + esbuild compilation check (cached by content hash)
   const tsJsFiles = Array.from(files.values()).filter((f) => /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/.test(f.path));
   const parsedAsts = new Map<string, any>();
-  const exportedSymbolsMap = new Map<string, { named: Set<string>; hasDefault: boolean }>();
+  const exportedSymbolsMap = new Map<string, { named: Set<string>; hasDefault: boolean; isCommonJs: boolean }>();
+  const linesCache = new Map<string, string[]>();
 
   for (const f of tsJsFiles) {
-    const isTs = /\.(ts|tsx|mts|cts)$/.test(f.path);
-    const isJsx = /\.(tsx|jsx|js)$/.test(f.path);
-    const plugins: any[] = ['decorators-legacy', 'classProperties', 'dynamicImport', 'topLevelAwait'];
-    if (isTs) plugins.push('typescript');
-    if (isJsx) plugins.push('jsx');
+    const cacheKey = crypto.createHash('sha256').update(f.path).update('\0').update(f.content).digest('hex');
+    let cached = fileCompileCache.get(cacheKey);
 
-    let babelSucceeded = false;
-    try {
-      const ast = babelParse(f.content, {
-        sourceType: 'unambiguous',
-        plugins,
-        errorRecovery: false,
-      });
-      parsedAsts.set(f.path, ast);
-      exportedSymbolsMap.set(f.path, collectAstExports(ast.program.body));
-      babelSucceeded = true;
-    } catch (err: any) {
-      const line = typeof err?.loc?.line === 'number' ? err.loc.line : 1;
-      const column = typeof err?.loc?.column === 'number' ? err.loc.column + 1 : undefined;
-      const msg = String(err?.message ?? 'Syntax error').replace(/\s*\(\d+:\d+\)\s*$/, '');
+    if (!cached) {
+      const isTs = /\.(ts|tsx|mts|cts)$/.test(f.path);
+      const isJsx = /\.(tsx|jsx|js)$/.test(f.path);
+      const plugins: any[] = ['decorators-legacy', 'classProperties', 'dynamicImport', 'topLevelAwait'];
+      if (isTs) plugins.push('typescript');
+      if (isJsx) plugins.push('jsx');
+
+      let ast: any | null = null;
+      let exportsInfo: { named: Set<string>; hasDefault: boolean; isCommonJs: boolean } | null = null;
+      let syntaxError: { line: number; column?: number; message: string } | undefined;
+      const buildErrors: { line: number; column?: number; text: string }[] = [];
+
+      try {
+        ast = babelParse(f.content, {
+          sourceType: 'unambiguous',
+          plugins,
+          errorRecovery: false,
+        });
+        exportsInfo = collectAstExports(ast.program.body);
+      } catch (err: any) {
+        const line = typeof err?.loc?.line === 'number' ? err.loc.line : 1;
+        const column = typeof err?.loc?.column === 'number' ? err.loc.column + 1 : undefined;
+        const message = String(err?.message ?? 'Syntax error').replace(/\s*\(\d+:\d+\)\s*$/, '');
+        syntaxError = { line, column, message };
+      }
+
+      if (ast) {
+        const loader = f.path.endsWith('.tsx')
+          ? 'tsx'
+          : f.path.endsWith('.ts') || f.path.endsWith('.mts') || f.path.endsWith('.cts')
+          ? 'ts'
+          : f.path.endsWith('.jsx')
+          ? 'jsx'
+          : 'js';
+        try {
+          esbuildTransformSync(f.content, { loader, sourcefile: f.path });
+        } catch (err: any) {
+          const errors = Array.isArray(err?.errors) ? err.errors : [];
+          for (const e of errors.slice(0, 3)) {
+            buildErrors.push({
+              line: e?.location?.line || 1,
+              column: e?.location?.column ? e.location.column + 1 : undefined,
+              text: String(e?.text ?? 'Compilation error'),
+            });
+          }
+        }
+      }
+
+      cached = { ast, exports: exportsInfo, syntaxError, buildErrors };
+      if (fileCompileCache.size >= MAX_COMPILE_CACHE_SIZE) {
+        const oldestKey = fileCompileCache.keys().next().value;
+        if (oldestKey !== undefined) fileCompileCache.delete(oldestKey);
+      }
+      fileCompileCache.set(cacheKey, cached);
+    }
+
+    if (cached.ast && cached.exports) {
+      parsedAsts.set(f.path, cached.ast);
+      exportedSymbolsMap.set(f.path, cached.exports);
+    }
+
+    if (cached.syntaxError) {
+      const { line, column, message } = cached.syntaxError;
       addIssue({
-        title: `Syntax error: ${msg}`,
-        titleAr: `خطأ نحوي (Syntax Error): ${msg}`,
+        title: `Syntax error: ${message}`,
+        titleAr: `خطأ نحوي (Syntax Error): ${message}`,
         category: 'syntax',
         severity: 'critical',
         confidence: 'confirmed',
@@ -413,9 +556,9 @@ export function runStaticAnalysis(
         filePath: f.path,
         line,
         column,
-        codeSnippet: getLineText(f.content, line),
-        cause: `Parser error at line ${line}: ${msg}`,
-        causeAr: `اكتشف المحلل النحوي خطأ في السطر ${line}: ${msg}`,
+        codeSnippet: getLineText(f.content, line, linesCache),
+        cause: `Parser error at line ${line}: ${message}`,
+        causeAr: `اكتشف المحلل النحوي خطأ في السطر ${line}: ${message}`,
         impact: 'Prevents the file from compiling or executing.',
         impactAr: 'يمنع الملف من التجميع أو التشغيل تماماً.',
         suggestedFix: 'Correct the syntax structure around the highlighted token.',
@@ -424,58 +567,42 @@ export function runStaticAnalysis(
       });
     }
 
-    // Run in-memory esbuild compilation verification (catches JSX/TS transpilation & duplicate export errors)
-    if (babelSucceeded) {
-      const loader = f.path.endsWith('.tsx')
-        ? 'tsx'
-        : f.path.endsWith('.ts') || f.path.endsWith('.mts') || f.path.endsWith('.cts')
-        ? 'ts'
-        : f.path.endsWith('.jsx')
-        ? 'jsx'
-        : 'js';
-      try {
-        esbuildTransformSync(f.content, { loader, sourcefile: f.path });
-      } catch (err: any) {
-        const errors = Array.isArray(err?.errors) ? err.errors : [];
-        for (const e of errors.slice(0, 3)) {
-          const line = e?.location?.line || 1;
-          const column = e?.location?.column ? e.location.column + 1 : undefined;
-          addIssue({
-            title: `Build / Compile error: ${e.text}`,
-            titleAr: `خطأ بناء وترجمة (Build Error): ${e.text}`,
-            category: 'build',
-            severity: 'critical',
-            confidence: 'confirmed',
-            source: 'static',
-            fileName: f.name,
-            filePath: f.path,
-            line,
-            column,
-            codeSnippet: getLineText(f.content, line),
-            cause: `esbuild compiler rejected this construct: ${e.text}`,
-            causeAr: `فشلت ترجمة الملف بواسطة المترجم: ${e.text}`,
-            impact: 'Production bundling and build scripts will fail.',
-            impactAr: 'سيفشل بناء المشروع للإنتاج عند تشغيل npm run build.',
-            suggestedFix: 'Fix the duplicate export, invalid JSX, or compilation error at the highlighted line.',
-            suggestedFixAr: 'عالج التصدير المكرر أو خطأ الترجمة في السطر المحدد.',
-            relatedFiles: getRelated(f.path),
-          });
-        }
-      }
+    for (const e of cached.buildErrors) {
+      addIssue({
+        title: `Build / Compile error: ${e.text}`,
+        titleAr: `خطأ بناء وترجمة (Build Error): ${e.text}`,
+        category: 'build',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static',
+        fileName: f.name,
+        filePath: f.path,
+        line: e.line,
+        column: e.column,
+        codeSnippet: getLineText(f.content, e.line, linesCache),
+        cause: `esbuild compiler rejected this construct: ${e.text}`,
+        causeAr: `فشلت ترجمة الملف بواسطة المترجم: ${e.text}`,
+        impact: 'Production bundling and build scripts will fail.',
+        impactAr: 'سيفشل بناء المشروع للإنتاج عند تشغيل npm run build.',
+        suggestedFix: 'Fix the duplicate export, invalid JSX, or compilation error at the highlighted line.',
+        suggestedFixAr: 'عالج التصدير المكرر أو خطأ الترجمة في السطر المحدد.',
+        relatedFiles: getRelated(f.path),
+      });
     }
   }
 
   // 4. AST Walks for Imports/Exports, require(), Missing Packages, and React Hooks Rules
+  const tsAliases = getTsconfigPathAliases(files);
   for (const f of tsJsFiles) {
     const ast = parsedAsts.get(f.path);
     if (!ast) continue;
-    walkBabelAst(ast.program, f, files, declaredPackages, Boolean(pkgJson), exportedSymbolsMap, getRelated, addIssue);
+    walkBabelAst(ast.program, f, files, tsAliases, declaredPackages, Boolean(pkgJson), exportedSymbolsMap, getRelated, addIssue);
   }
 
   // 5. Cross-file Backend API Route <-> Frontend Fetch/Axios Endpoint Verification
   checkBackendFrontendApiRoutes(files, addIssue);
 
-  // 6. Cross-language Security, Secrets, Config & Multi-Language Static Checks (Python, SQL, PHP, Dart, Java/C#)
+  // 6. Cross-language Security, Secrets, Config & Multi-Language Static Checks (Python, SQL, PHP, Dart)
   for (const f of files.values()) {
     runPatternSecurityAndConfigChecks(f, getRelated, addIssue);
     runLanguageSpecificChecks(f, getRelated, addIssue);
@@ -489,6 +616,7 @@ function checkBackendFrontendApiRoutes(
   addIssue: (issue: Omit<CodeIssue, 'id' | 'status'>) => void
 ) {
   const declaredRoutes = new Map<string, string[]>(); // normalized '/api/...' -> filePaths
+  const mountedApiPrefixes: string[] = [];
   const backendFiles: string[] = [];
 
   for (const f of files.values()) {
@@ -512,13 +640,23 @@ function checkBackendFrontendApiRoutes(
       backendFiles.push(f.path);
     }
 
-    // Express / Fastify route declarations: app.get('/api/...', ...) or router.post('/api/...', ...)
-    const routeRegex = /\b(?:app|router|fastify)\.(?:get|post|put|patch|delete|all|use)\s*\(\s*['"`](\/api\/[^'"`]+)['"`]/g;
+    // Express / Fastify / Hono / Flask route declarations
+    const routeRegex = /\b(?:app|router|fastify|hono)\.(?:get|post|put|patch|delete|all|route)\s*\(\s*['"`](\/api\/[^'"`]+)['"`]/g;
     let m: RegExpExecArray | null;
     while ((m = routeRegex.exec(f.content)) !== null) {
       const normalized = normalizeApiPath(m[1]);
       if (!declaredRoutes.has(normalized)) declaredRoutes.set(normalized, []);
       declaredRoutes.get(normalized)!.push(f.path);
+      if (!backendFiles.includes(f.path)) backendFiles.push(f.path);
+    }
+
+    // Express sub-router mounts: app.use('/api/orders', ordersRouter)
+    const mountRegex = /\b(?:app|router)\.(?:use|route)\s*\(\s*['"`](\/api\/[^'"`]+)['"`]/g;
+    while ((m = mountRegex.exec(f.content)) !== null) {
+      const prefix = normalizeApiPath(m[1]);
+      if (!mountedApiPrefixes.includes(prefix)) mountedApiPrefixes.push(prefix);
+      if (!declaredRoutes.has(prefix)) declaredRoutes.set(prefix, []);
+      if (!declaredRoutes.get(prefix)!.includes(f.path)) declaredRoutes.get(prefix)!.push(f.path);
       if (!backendFiles.includes(f.path)) backendFiles.push(f.path);
     }
   }
@@ -527,7 +665,7 @@ function checkBackendFrontendApiRoutes(
   if (declaredRoutes.size === 0) return;
 
   const declaredPatterns = Array.from(declaredRoutes.keys());
-  const clientCallRegex = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"`](\/api\/[^'"`?\s]+)['"`]/g;
+  const clientCallRegex = /\b(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*(['"`])(\/api\/[^'"`?\s]+)\1(\s*\+)?/g;
 
   for (const f of files.values()) {
     if (!/\.(ts|tsx|js|jsx)$/.test(f.path)) continue;
@@ -537,12 +675,23 @@ function checkBackendFrontendApiRoutes(
       clientCallRegex.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = clientCallRegex.exec(lineText)) !== null) {
-        const calledPath = normalizeApiPath(m[1]);
-        const matched = declaredPatterns.some((pat) => apiRouteMatches(pat, calledPath));
-        if (!matched) {
+        const rawCalled = m[2];
+        const hasPlusConcat = Boolean(m[3]);
+        // Normalize template expressions ${...} inside backtick URLs to :param
+        const calledPath = normalizeApiPath(rawCalled.replace(/\$\{[^}]+\}/g, ':param'));
+
+        const matchedExact = declaredPatterns.some((pat) => apiRouteMatches(pat, calledPath));
+        const matchedMountPrefix = mountedApiPrefixes.some(
+          (prefix) => calledPath === prefix || calledPath.startsWith(`${prefix}/`)
+        );
+        const matchedConcatPrefix =
+          hasPlusConcat &&
+          declaredPatterns.some((pat) => pat === calledPath || pat.startsWith(`${calledPath}/`));
+
+        if (!matchedExact && !matchedMountPrefix && !matchedConcatPrefix) {
           addIssue({
-            title: `API endpoint "${m[1]}" does not match any backend route in project`,
-            titleAr: `مسار API المستدعى "${m[1]}" لا يطابق أي مسار معرف في الخادم`,
+            title: `API endpoint "${rawCalled}" does not match any backend route in project`,
+            titleAr: `مسار API المستدعى "${rawCalled}" لا يطابق أي مسار معرف في الخادم`,
             category: 'api_connection',
             severity: 'high',
             confidence: 'potential',
@@ -551,8 +700,8 @@ function checkBackendFrontendApiRoutes(
             filePath: f.path,
             line: i + 1,
             codeSnippet: lineText.trim(),
-            cause: `Frontend calls "${m[1]}", which was not found among backend route handlers (${declaredPatterns.slice(0, 5).join(', ')}).`,
-            causeAr: `الواجهة تطلب المسار "${m[1]}" لكنه غير موجود ضمن مسارات الخادم المكتشفة (${declaredPatterns.slice(0, 5).join(', ')}).`,
+            cause: `Frontend calls "${rawCalled}", which was not found among backend route handlers (${declaredPatterns.slice(0, 5).join(', ')}).`,
+            causeAr: `الواجهة تطلب المسار "${rawCalled}" لكنه غير موجود ضمن مسارات الخادم المكتشفة (${declaredPatterns.slice(0, 5).join(', ')}).`,
             impact: 'API requests to this endpoint will return 404 Not Found.',
             impactAr: 'ستفشل طلبات الشبكة إلى هذا المسار بخطأ 404 Not Found.',
             suggestedFix: 'Align the frontend URL path with the backend route definition or add the missing handler.',
@@ -574,27 +723,52 @@ function apiRouteMatches(declaredPattern: string, calledPath: string): boolean {
   const callParts = calledPath.split('/').filter(Boolean);
   if (decParts.length !== callParts.length) return false;
   for (let i = 0; i < decParts.length; i++) {
-    if (decParts[i].startsWith(':')) continue;
+    if (decParts[i].startsWith(':') || callParts[i].startsWith(':')) continue;
     if (decParts[i] !== callParts[i]) return false;
   }
   return true;
+}
+
+function extractReactHookName(callee: any): string | null {
+  if (!callee) return null;
+  if (callee.type === 'Identifier' && /^use[A-Z]/.test(callee.name)) {
+    return callee.name;
+  }
+  if (
+    callee.type === 'MemberExpression' &&
+    !callee.computed &&
+    callee.object?.type === 'Identifier' &&
+    callee.object.name === 'React' &&
+    callee.property?.type === 'Identifier' &&
+    /^use[A-Z]/.test(callee.property.name)
+  ) {
+    return callee.property.name;
+  }
+  return null;
 }
 
 function walkBabelAst(
   program: any,
   file: ProjectFile,
   files: Map<string, ProjectFile>,
+  tsAliases: { baseUrl: string; mappings: [string, string[]][] },
   declaredPackages: Set<string>,
   hasPackageJson: boolean,
-  exportedSymbolsMap: Map<string, { named: Set<string>; hasDefault: boolean }>,
+  exportedSymbolsMap: Map<string, { named: Set<string>; hasDefault: boolean; isCommonJs: boolean }>,
   getRelated: (p: string) => string[],
   addIssue: (issue: Omit<CodeIssue, 'id' | 'status'>) => void
 ) {
-  const isReactHookName = (name: string) => /^use[A-Z0-9]/.test(name);
+  const checkModuleSpecifier = (
+    spec: string,
+    line: number,
+    nextSymbol: string | undefined,
+    specifiers?: any[],
+    isTypeOnlyImport = false
+  ) => {
+    if (/^(?:https?:|data:|virtual:|bun:|npm:)/.test(spec)) return;
 
-  const checkModuleSpecifier = (spec: string, line: number, nextSymbol: string | undefined, specifiers?: any[]) => {
-    if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('@/')) {
-      const resolved = resolveModulePath(file.path, spec, files);
+    if (isLocalModuleSpecifier(spec)) {
+      const resolved = resolveModulePath(file.path, spec, files, tsAliases);
       if (!resolved) {
         addIssue({
           title: `Unresolved local import "${spec}"`,
@@ -616,9 +790,9 @@ function walkBabelAst(
           suggestedFixAr: 'تحقق من صحة المسار النسبي واسم الملف أو أنشئ الملف المفقود.',
           relatedFiles: getRelated(file.path),
         });
-      } else if (exportedSymbolsMap.has(resolved) && Array.isArray(specifiers)) {
+      } else if (exportedSymbolsMap.has(resolved) && Array.isArray(specifiers) && specifiers.length > 0) {
         const targetExports = exportedSymbolsMap.get(resolved)!;
-        if (!targetExports.named.has('*') && /\.(ts|tsx|js|jsx|mts|mjs)$/.test(resolved)) {
+        if (!targetExports.isCommonJs && !targetExports.named.has('*') && /\.(ts|tsx|js|jsx|mts|mjs)$/.test(resolved)) {
           for (const s of specifiers) {
             if (s.type === 'ImportDefaultSpecifier' && !targetExports.hasDefault) {
               addIssue({
@@ -667,9 +841,11 @@ function walkBabelAst(
           }
         }
       }
-    } else if (hasPackageJson && !NODE_BUILTINS.has(spec) && !spec.startsWith('virtual:')) {
+    } else if (hasPackageJson && !NODE_BUILTINS.has(spec)) {
       const pkgName = getPackageRootName(spec);
-      if (!spec.startsWith('#') && !spec.startsWith('~') && !declaredPackages.has(pkgName)) {
+      const typesPkgName = `@types/${pkgName.replace(/^@([^/]+)\//, '$1__')}`;
+      const hasTypesPkg = isTypeOnlyImport && declaredPackages.has(typesPkgName);
+      if (!spec.startsWith('#') && !declaredPackages.has(pkgName) && !hasTypesPkg) {
         addIssue({
           title: `Package "${pkgName}" is imported but missing from package.json`,
           titleAr: `الحزمة "${pkgName}" مستوردة لكنها غير مضافة في package.json`,
@@ -736,57 +912,44 @@ function walkBabelAst(
       nextControlFlow = 'loop';
     } else if (node.type === 'SwitchStatement') {
       nextControlFlow = 'switch statement';
+    } else if (node.type === 'TryStatement') {
+      nextControlFlow = 'try/catch block';
     }
 
-    // Check ES ImportDeclaration
+    // Check ES ImportDeclaration & re-exports
     if (node.type === 'ImportDeclaration' && typeof node.source?.value === 'string') {
-      checkModuleSpecifier(node.source.value, node.loc?.start?.line ?? 1, nextSymbol, node.specifiers);
-    }
-
-    // Check CommonJS require('...')
-    if (
-      node.type === 'CallExpression' &&
-      node.callee?.type === 'Identifier' &&
-      node.callee.name === 'require' &&
-      node.arguments?.[0]?.type === 'StringLiteral'
+      const isTypeOnly =
+        node.importKind === 'type' ||
+        (Array.isArray(node.specifiers) &&
+          node.specifiers.length > 0 &&
+          node.specifiers.every((s: any) => s.importKind === 'type'));
+      checkModuleSpecifier(node.source.value, node.loc?.start?.line ?? 1, nextSymbol, node.specifiers, isTypeOnly);
+    } else if (
+      (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') &&
+      typeof node.source?.value === 'string'
     ) {
-      checkModuleSpecifier(node.arguments[0].value, node.loc?.start?.line ?? 1, nextSymbol);
+      const isTypeOnly = node.exportKind === 'type';
+      checkModuleSpecifier(node.source.value, node.loc?.start?.line ?? 1, nextSymbol, undefined, isTypeOnly);
     }
 
-    // Check React Hook calls inside conditional/loop/callback control flow
-    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && isReactHookName(node.callee.name)) {
-      const fnName: string = node.callee.name;
-      const line: number = node.loc?.start?.line ?? 1;
-      if (nextControlFlow) {
-        addIssue({
-          title: `React Hook "${fnName}" called inside a ${nextControlFlow}`,
-          titleAr: `استدعاء React Hook "${fnName}" داخل ${nextControlFlow}`,
-          category: 'react_hooks',
-          severity: 'high',
-          confidence: 'confirmed',
-          source: 'static',
-          fileName: file.name,
-          filePath: file.path,
-          line,
-          symbolName: nextSymbol,
-          codeSnippet: getLineText(file.content, line),
-          cause: `React Hooks must be called unconditionally at the top level of a React component or custom hook, not inside a ${nextControlFlow}.`,
-          causeAr: `يجب استدعاء React Hooks في المستوى الأعلى للمكون فقط وليس داخل الشروط أو الحلقات أو الدوال المتداخلة.`,
-          impact: 'Violates Rules of Hooks and causes state corruption or React crash on re-render.',
-          impactAr: 'يخالف قواعد React Hooks ويؤدي لتعطل الحالة أو انهيار المكون عند إعادة التصيير.',
-          suggestedFix: `Move "${fnName}" to the top level of the component before any conditional returns or loops.`,
-          suggestedFixAr: `انقل استدعاء "${fnName}" إلى المستوى الأعلى للمكون قبل أي شرط أو حلقة.`,
-          relatedFiles: getRelated(file.path),
-        });
+    // Check CommonJS require('...') and dynamic import('...')
+    if (node.type === 'CallExpression' && node.arguments?.[0]?.type === 'StringLiteral') {
+      if (node.callee?.type === 'Identifier' && node.callee.name === 'require') {
+        checkModuleSpecifier(node.arguments[0].value, node.loc?.start?.line ?? 1, nextSymbol);
+      } else if (node.callee?.type === 'Import') {
+        checkModuleSpecifier(node.arguments[0].value, node.loc?.start?.line ?? 1, nextSymbol);
       }
+    }
 
-      // Check useEffect infinite-loop risk: setState inside useEffect with NO dependency array
-      if (fnName === 'useEffect' && node.arguments?.length === 1) {
-        const cb = node.arguments[0];
-        if (containsStateSetterCall(cb)) {
+    // Check React Hook calls (useX or React.useX) inside conditional/loop/callback control flow
+    if (node.type === 'CallExpression') {
+      const fnName = extractReactHookName(node.callee);
+      if (fnName) {
+        const line: number = node.loc?.start?.line ?? 1;
+        if (nextControlFlow) {
           addIssue({
-            title: 'useEffect updates state without a dependency array (infinite render loop)',
-            titleAr: 'دالة useEffect تقوم بتحديث الحالة بدون مصفوفة اعتماديات (حلقة إعادة تصيير لا نهائية)',
+            title: `React Hook "${fnName}" called inside a ${nextControlFlow}`,
+            titleAr: `استدعاء React Hook "${fnName}" داخل ${nextControlFlow}`,
             category: 'react_hooks',
             severity: 'high',
             confidence: 'confirmed',
@@ -796,14 +959,41 @@ function walkBabelAst(
             line,
             symbolName: nextSymbol,
             codeSnippet: getLineText(file.content, line),
-            cause: 'Calling a state setter inside useEffect without a second dependency array argument triggers re-renders on every render cycle.',
-            causeAr: 'استدعاء دالة تحديث الحالة داخل useEffect بدون تمرير مصفوفة الاعتماديات [] يسبب تكرار التصيير بلا توقف.',
-            impact: 'Causes browser freeze, high CPU usage, and React maximum update depth exceeded crash.',
-            impactAr: 'يسبب تجمد المتصفح واستهلاكاً مرتفعاً للمعالج وانهيار React.',
-            suggestedFix: 'Pass an explicit dependency array (e.g. [] or [dep]) as the second argument to useEffect.',
-            suggestedFixAr: 'أضف مصفوفة الاعتماديات المناسبة (مثل [] أو [المتغير]) كمعامل ثانٍ لـ useEffect.',
+            cause: `React Hooks must be called unconditionally at the top level of a React component or custom hook, not inside a ${nextControlFlow}.`,
+            causeAr: `يجب استدعاء React Hooks في المستوى الأعلى للمكون فقط وليس داخل الشروط أو الحلقات أو الدوال المتداخلة.`,
+            impact: 'Violates Rules of Hooks and causes state corruption or React crash on re-render.',
+            impactAr: 'يخالف قواعد React Hooks ويؤدي لتعطل الحالة أو انهيار المكون عند إعادة التصيير.',
+            suggestedFix: `Move "${fnName}" to the top level of the component before any conditional returns or loops.`,
+            suggestedFixAr: `انقل استدعاء "${fnName}" إلى المستوى الأعلى للمكون قبل أي شرط أو حلقة.`,
             relatedFiles: getRelated(file.path),
           });
+        }
+
+        // Check useEffect infinite-loop risk: setState inside useEffect with NO dependency array
+        if (fnName === 'useEffect' && node.arguments?.length === 1) {
+          const cb = node.arguments[0];
+          if (containsStateSetterCall(cb)) {
+            addIssue({
+              title: 'useEffect updates state without a dependency array (infinite render loop)',
+              titleAr: 'دالة useEffect تقوم بتحديث الحالة بدون مصفوفة اعتماديات (حلقة إعادة تصيير لا نهائية)',
+              category: 'react_hooks',
+              severity: 'high',
+              confidence: 'confirmed',
+              source: 'static',
+              fileName: file.name,
+              filePath: file.path,
+              line,
+              symbolName: nextSymbol,
+              codeSnippet: getLineText(file.content, line),
+              cause: 'Calling a state setter inside useEffect without a second dependency array argument triggers re-renders on every render cycle.',
+              causeAr: 'استدعاء دالة تحديث الحالة داخل useEffect بدون تمرير مصفوفة الاعتماديات [] يسبب تكرار التصيير بلا توقف.',
+              impact: 'Causes browser freeze, high CPU usage, and React maximum update depth exceeded crash.',
+              impactAr: 'يسبب تجمد المتصفح واستهلاكاً مرتفعاً للمعالج وانهيار React.',
+              suggestedFix: 'Pass an explicit dependency array (e.g. [] or [dep]) as the second argument to useEffect.',
+              suggestedFixAr: 'أضف مصفوفة الاعتماديات المناسبة (مثل [] أو [المتغير]) كمعامل ثانٍ لـ useEffect.',
+              relatedFiles: getRelated(file.path),
+            });
+          }
         }
       }
     }
@@ -815,10 +1005,10 @@ function walkBabelAst(
         if (stmt.type === 'IfStatement' && containsReturnStatement(stmt)) {
           sawConditionalReturn = true;
         } else if (sawConditionalReturn) {
-          const hookCall = findTopLevelHookInStatement(stmt, isReactHookName);
-          if (hookCall) {
-            const line: number = hookCall.loc?.start?.line ?? stmt.loc?.start?.line ?? 1;
-            const fnName: string = hookCall.callee?.name || 'Hook';
+          const hookInfo = findTopLevelHookInStatement(stmt);
+          if (hookInfo) {
+            const line: number = hookInfo.call.loc?.start?.line ?? stmt.loc?.start?.line ?? 1;
+            const fnName: string = hookInfo.name;
             addIssue({
               title: `React Hook "${fnName}" called conditionally after an early return`,
               titleAr: `استدعاء React Hook "${fnName}" بعد جملة return شرطية مبكرة`,
@@ -902,19 +1092,16 @@ function containsReturnStatement(node: any): boolean {
   return false;
 }
 
-function findTopLevelHookInStatement(stmt: any, isHook: (n: string) => boolean): any | null {
-  if (
-    stmt.type === 'ExpressionStatement' &&
-    stmt.expression?.type === 'CallExpression' &&
-    stmt.expression.callee?.type === 'Identifier' &&
-    isHook(stmt.expression.callee.name)
-  ) {
-    return stmt.expression;
+function findTopLevelHookInStatement(stmt: any): { call: any; name: string } | null {
+  if (stmt.type === 'ExpressionStatement' && stmt.expression?.type === 'CallExpression') {
+    const name = extractReactHookName(stmt.expression.callee);
+    if (name) return { call: stmt.expression, name };
   }
   if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
     for (const d of stmt.declarations) {
-      if (d.init?.type === 'CallExpression' && d.init.callee?.type === 'Identifier' && isHook(d.init.callee.name)) {
-        return d.init;
+      if (d.init?.type === 'CallExpression') {
+        const name = extractReactHookName(d.init.callee);
+        if (name) return { call: d.init, name };
       }
     }
   }
@@ -926,6 +1113,15 @@ function runPatternSecurityAndConfigChecks(
   getRelated: (p: string) => string[],
   addIssue: (issue: Omit<CodeIssue, 'id' | 'status'>) => void
 ) {
+  const baseLower = file.name.toLowerCase();
+  const isDocOrLockFile =
+    /\.(md|txt|lock)$/i.test(file.path) ||
+    baseLower === 'package-lock.json' ||
+    baseLower === 'yarn.lock' ||
+    baseLower === 'pnpm-lock.yaml';
+  const isEnvExample =
+    baseLower === '.env.example' || baseLower === '.env.sample' || baseLower === '.env.template';
+
   const lines = file.content.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
@@ -934,9 +1130,9 @@ function runPatternSecurityAndConfigChecks(
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*')) continue;
 
-    // 1. Hardcoded API keys / Secrets
+    // 1. Hardcoded API keys / Secrets (check across all text files)
     const secretMatch = rawLine.match(
-      /(sk-[A-Za-z0-9_-]{24,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]+PRIVATE KEY-----)/
+      /(sk-(?:proj-|live_|test_)?[A-Za-z0-9_-]{24,}|AIza[0-9A-Za-z_-]{30,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{24,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----)/
     );
     if (secretMatch) {
       addIssue({
@@ -959,6 +1155,8 @@ function runPatternSecurityAndConfigChecks(
         relatedFiles: getRelated(file.path),
       });
     }
+
+    if (isDocOrLockFile || isEnvExample) continue;
 
     // 2. XSS / Unsafe HTML / eval sinks
     if (/\bdangerouslySetInnerHTML\b/.test(rawLine) || /\.innerHTML\s*=/.test(rawLine) || /\bdocument\.write\s*\(/.test(rawLine)) {
@@ -1005,11 +1203,12 @@ function runPatternSecurityAndConfigChecks(
       });
     }
 
-    // 3. SQL String Interpolation
-    if (
-      /(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b)[\s\S]*\$\{[^}]+\}/i.test(rawLine) ||
-      /(query|execute)\s*\(\s*[`'"].*(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b).*(\+|\$\{)/i.test(rawLine)
-    ) {
+    // 3. SQL String Interpolation (requires SQL clause syntax to avoid English UI text false positives)
+    const hasSqlQueryTemplate =
+      /(\bSELECT\b\s+[^`'\n]+\bFROM\b|\bINSERT\b\s+\bINTO\b|\bUPDATE\b\s+\w+\s+\bSET\b|\bDELETE\b\s+\bFROM\b)[^`\n]*\$\{[^}]+\}/i.test(rawLine) ||
+      /\.(query|execute)\s*\(\s*[`'"].*(\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b).*(\+|\$\{)/i.test(rawLine);
+
+    if (hasSqlQueryTemplate) {
       addIssue({
         title: 'Possible SQL Injection via string interpolation in query',
         titleAr: 'احتمال ثغرة حقن SQL بسبب دمج المتغيرات نصياً داخل الاستعلام',
@@ -1031,11 +1230,15 @@ function runPatternSecurityAndConfigChecks(
       });
     }
 
-    // 4. Command Injection
-    if (/(exec|execSync|spawnSync)\s*\(\s*`[^`]*\$\{/.test(rawLine)) {
+    // 4. Command Injection (avoid matching RegExp.prototype.exec)
+    if (
+      /(?:^|[^.\w])(?:exec|execSync|spawnSync)\s*\(\s*(`[^`]*\$\{|['"][^'"]*['"]\s*\+)/.test(rawLine) ||
+      /\b(?:child_process|cp|execa)\.(?:exec|execSync|spawnSync)\s*\(\s*(`[^`]*\$\{|['"][^'"]*['"]\s*\+)/.test(rawLine) ||
+      /\bspawn(?:Sync)?\s*\([^)]*shell\s*:\s*true/.test(rawLine)
+    ) {
       addIssue({
         title: 'Command Injection risk in shell execution with template interpolation',
-        titleAr: 'خطر حقن أوامر النظام (Command Injection) في استدعاء exec',
+        titleAr: 'خطر حقن أوامر النظام (Command Injection) في استدعاء التنفيذ الطرفي',
         category: 'security',
         severity: 'critical',
         confidence: 'confirmed',
@@ -1044,8 +1247,8 @@ function runPatternSecurityAndConfigChecks(
         filePath: file.path,
         line: lineNum,
         codeSnippet: rawLine.trim(),
-        cause: 'Interpolating variables into shell command strings allows shell metacharacter injection.',
-        causeAr: 'دمج المتغيرات داخل أوامر الطرفية يسمح بتنفيذ أوامر غير مصرح بها.',
+        cause: 'Interpolating variables into shell command strings or setting shell: true allows shell metacharacter injection.',
+        causeAr: 'دمج المتغيرات داخل أوامر الطرفية أو تفعيل shell: true يسمح بتنفيذ أوامر غير مصرح بها.',
         impact: 'Remote code execution if untrusted input reaches this call.',
         impactAr: 'قد يؤدي إلى تنفيذ أوامر عشوائية على الخادم.',
         suggestedFix: 'Use execFile or spawn with an argument array and shell: false.',
@@ -1122,6 +1325,81 @@ function runPatternSecurityAndConfigChecks(
         relatedFiles: getRelated(file.path),
       });
     }
+
+    // 8. Disabled TLS verification
+    if (/rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]/.test(rawLine)) {
+      addIssue({
+        title: 'TLS certificate verification disabled',
+        titleAr: 'تعطيل التحقق من شهادات الأمان TLS/SSL',
+        category: 'security',
+        severity: 'high',
+        confidence: 'confirmed',
+        source: 'static',
+        fileName: file.name,
+        filePath: file.path,
+        line: lineNum,
+        codeSnippet: rawLine.trim(),
+        cause: 'Disabling TLS certificate checks allows Man-in-the-Middle interception of encrypted traffic.',
+        causeAr: 'تعطيل التحقق من شهادة SSL يسمح باعتراض الاتصال والتنصت على البيانات.',
+        impact: 'Exposes API payloads and credentials on untrusted networks.',
+        impactAr: 'يعرض البيانات والاعتمادات للخطر عبر الشبكات غير الموثوقة.',
+        suggestedFix: 'Remove rejectUnauthorized: false and configure proper CA certificates.',
+        suggestedFixAr: 'أزل خيار تعطيل التحقق من الشهادة واستخدم شهادات موثوقة.',
+        relatedFiles: getRelated(file.path),
+      });
+    }
+
+    // 9. Weak PRNG (Math.random) used for tokens / secrets / OTPs
+    if (
+      /\b(?:token|secret|password|sessionId|apiKey|otp|pin|nonce|csrf|salt|authCode)\b[^;\n]*\bMath\.random\s*\(/i.test(rawLine)
+    ) {
+      addIssue({
+        title: 'Weak pseudo-random generator (Math.random) used for security-sensitive value',
+        titleAr: 'استخدام مولد عشوائي ضعيف (Math.random) لإنشاء قيمة أمنية حساسة',
+        category: 'security',
+        severity: 'medium',
+        confidence: 'potential',
+        source: 'static',
+        fileName: file.name,
+        filePath: file.path,
+        line: lineNum,
+        codeSnippet: rawLine.trim(),
+        cause: 'Math.random() is not cryptographically secure and can be predicted by attackers.',
+        causeAr: 'دالة Math.random() غير آمنة تشفيرياً ويمكن التنبؤ بمخرجاتها.',
+        impact: 'Predictable tokens, OTPs, or session identifiers risk account takeover.',
+        impactAr: 'قد يؤدي لتخمين الرموز السرية أو اختراق الجلسات.',
+        suggestedFix: 'Use crypto.randomBytes() / crypto.randomUUID() in Node.js or crypto.getRandomValues() in browsers.',
+        suggestedFixAr: 'استخدم crypto.randomBytes() أو crypto.randomUUID() بدلاً من Math.random().',
+        relatedFiles: getRelated(file.path),
+      });
+    }
+
+    // 10. Sensitive tokens / secrets persisted in localStorage
+    if (
+      /\blocalStorage\.setItem\s*\(\s*['"][^'"]*(?:token|jwt|secret|password|refresh_token|access_token|api_?key)[^'"]*['"]/i.test(
+        rawLine
+      )
+    ) {
+      addIssue({
+        title: 'Sensitive auth token or credential stored in localStorage',
+        titleAr: 'تخزين رمز مصادقة أو بيانات حساسة داخل localStorage',
+        category: 'auth',
+        severity: 'medium',
+        confidence: 'potential',
+        source: 'static',
+        fileName: file.name,
+        filePath: file.path,
+        line: lineNum,
+        codeSnippet: rawLine.trim(),
+        cause: 'Data stored in localStorage is readable by any script executing on the origin, including XSS payloads.',
+        causeAr: 'البيانات المخزنة في localStorage يمكن قراءتها عبر أي سكربت في الصفحة عند وجود ثغرة XSS.',
+        impact: 'Increases blast radius of cross-site scripting attacks to full session theft.',
+        impactAr: 'يزيد خطر سرقة جلسة المستخدم عند حدوث أي ثغرة XSS.',
+        suggestedFix: 'Prefer HttpOnly, Secure, SameSite cookies for session credentials whenever possible.',
+        suggestedFixAr: 'يُفضل استخدام ملفات تعريف الارتباط المحمية (HttpOnly + Secure + SameSite) لتخزين الجلسات.',
+        relatedFiles: getRelated(file.path),
+      });
+    }
   }
 }
 
@@ -1183,6 +1461,28 @@ function runLanguageSpecificChecks(
         });
       }
 
+      if (/\byaml\.load\s*\(/.test(line) && !/Loader\s*=\s*(?:yaml\.)?SafeLoader/.test(line)) {
+        addIssue({
+          title: 'Unsafe yaml.load() call without SafeLoader',
+          titleAr: 'استدعاء غير آمن للدالة yaml.load() بدون SafeLoader',
+          category: 'security',
+          severity: 'high',
+          confidence: 'confirmed',
+          source: 'static',
+          fileName: file.name,
+          filePath: file.path,
+          line: lineNum,
+          codeSnippet: line.trim(),
+          cause: 'yaml.load() without SafeLoader can instantiate arbitrary Python objects from untrusted YAML.',
+          causeAr: 'دالة yaml.load بدون SafeLoader قد تسمح بتنفيذ كود بايثون عشوائي من ملفات YAML.',
+          impact: 'Arbitrary code execution risk when parsing untrusted YAML.',
+          impactAr: 'خطر تنفيذ أوامر عشوائية عند قراءة ملفات YAML خارجية.',
+          suggestedFix: 'Use yaml.safe_load() or pass Loader=yaml.SafeLoader.',
+          suggestedFixAr: 'استخدم yaml.safe_load() أو مرر Loader=yaml.SafeLoader.',
+          relatedFiles: getRelated(file.path),
+        });
+      }
+
       if (/^\s*def\s+\w+\s*\([^)]*=\s*(\[\]|\{\})/.test(line)) {
         addIssue({
           title: 'Mutable default argument in Python function definition',
@@ -1236,7 +1536,6 @@ function runLanguageSpecificChecks(
       const line = lines[i];
       if (/^\s*--/.test(line)) continue;
       if (/^\s*(DELETE\s+FROM|UPDATE\s+\w+\s+SET)\b/i.test(line) && !/\bWHERE\b/i.test(line)) {
-        // Check next few lines before semicolon for WHERE
         const block = lines.slice(i, Math.min(lines.length, i + 5)).join(' ');
         const beforeSemi = block.split(';')[0];
         if (!/\bWHERE\b/i.test(beforeSemi)) {
@@ -1269,6 +1568,7 @@ function runLanguageSpecificChecks(
     for (let i = 0; i < lines.length; i++) {
       const lineNum = i + 1;
       const line = lines[i];
+      if (/^\s*(\/\/|#|\*)/.test(line)) continue;
       if (/mysqli_query|->query\s*\(/.test(line) && /\$_(GET|POST|REQUEST|COOKIE)/.test(line)) {
         addIssue({
           title: 'PHP SQL Injection: superglobal input passed directly into SQL query',
@@ -1290,6 +1590,27 @@ function runLanguageSpecificChecks(
           relatedFiles: getRelated(file.path),
         });
       }
+      if (/\b(eval|shell_exec|system|exec|passthru)\s*\([^)]*\$_(GET|POST|REQUEST|COOKIE)/.test(line)) {
+        addIssue({
+          title: 'PHP Remote Code / Command Execution via superglobal input',
+          titleAr: 'ثغرة تنفيذ كود أو أوامر عن بعد في PHP عبر مدخلات الطلب',
+          category: 'security',
+          severity: 'critical',
+          confidence: 'confirmed',
+          source: 'static',
+          fileName: file.name,
+          filePath: file.path,
+          line: lineNum,
+          codeSnippet: line.trim(),
+          cause: 'Unsanitized HTTP request input is passed directly to eval or shell execution.',
+          causeAr: 'يتم تمرير مدخلات الطلب مباشرة إلى دوال التنفيذ البرمجي أو الطرفي.',
+          impact: 'Complete server compromise.',
+          impactAr: 'اختراق كامل للخادم.',
+          suggestedFix: 'Never pass user input to eval or shell commands; use strict allowlists and safe APIs.',
+          suggestedFixAr: 'امنع تمرير مدخلات المستخدم لدوال التنفيذ واستخدم بدائل آمنة.',
+          relatedFiles: getRelated(file.path),
+        });
+      }
     }
   }
 
@@ -1298,6 +1619,7 @@ function runLanguageSpecificChecks(
     for (let i = 0; i < lines.length; i++) {
       const lineNum = i + 1;
       const line = lines[i];
+      if (/^\s*\/\//.test(line)) continue;
       if (/http:\/\/(?!localhost|127\.0\.0\.1|10\.0\.2\.2)/.test(line)) {
         addIssue({
           title: 'Cleartext HTTP URL used in Flutter/Dart code',

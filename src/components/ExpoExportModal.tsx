@@ -143,7 +143,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75">
-      <div className="w-full max-w-5xl max-h-[92vh] rounded-xl border border-slate-700 bg-[#0E131D] text-slate-100 flex flex-col overflow-hidden">
+      <div className="w-full max-w-5xl max-h-[92vh] rounded-xl border border-slate-700/80 bg-[#0D131F] text-slate-100 flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -198,14 +198,17 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                   dir="ltr"
                   value={siteUrl}
                   onChange={(e) => setSiteUrl(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
                   placeholder="https://..."
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#090D16] border border-slate-700/80 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
                 />
                 <a
-                  href={bundle?.config.siteUrl ?? siteUrl}
+                  href={(() => {
+                    const candidate = bundle?.config.siteUrl ?? siteUrl;
+                    return /^https?:\/\//i.test(candidate.trim()) ? candidate.trim() : '#';
+                  })()}
                   target="_blank"
-                  rel="noreferrer"
-                  className="p-2 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-200"
+                  rel="noopener noreferrer"
+                  className="p-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-slate-200 transition-colors duration-150"
                   title={siteUrl}
                 >
                   <ExternalLink className="w-4 h-4" />
@@ -219,7 +222,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                 type="text"
                 value={appName}
                 onChange={(e) => setAppName(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
+                className="w-full px-3 py-2 rounded-lg bg-[#090D16] border border-slate-700/80 text-xs text-slate-100 focus:outline-none focus:border-blue-500"
               />
             </div>
 
@@ -230,7 +233,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                 dir="ltr"
                 value={slug}
                 onChange={(e) => setSlug(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
+                className="w-full px-3 py-2 rounded-lg bg-[#090D16] border border-slate-700/80 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
               />
             </div>
 
@@ -241,7 +244,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                 dir="ltr"
                 value={packageId}
                 onChange={(e) => setPackageId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
+                className="w-full px-3 py-2 rounded-lg bg-[#090D16] border border-slate-700/80 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
               />
             </div>
 
@@ -250,7 +253,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
               <select
                 value={defaultProfile}
                 onChange={(e) => setDefaultProfile(e.target.value as 'preview' | 'production' | 'development')}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
+                className="w-full px-3 py-2 rounded-lg bg-[#090D16] border border-slate-700/80 text-xs font-mono text-slate-100 focus:outline-none focus:border-blue-500"
               >
                 <option value="preview">preview (APK Direct Install Link)</option>
                 <option value="production">production (Google Play AAB / App Store)</option>
@@ -260,7 +263,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
           </div>
 
           {/* Direct Package Download Link + EAS Command */}
-          <div className="rounded-lg border border-slate-800 bg-[#0B0F17] p-4 space-y-3">
+          <div className="rounded-lg border border-slate-800/90 bg-[#090D16] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                 <Link2 className="w-4 h-4 text-blue-400" />
@@ -275,7 +278,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                 <span>{copiedKey === 'cmd' ? t.expo.copied : t.expo.copyFile}</span>
               </button>
             </div>
-            <pre dir="ltr" className="text-xs font-mono text-emerald-300 bg-[#111827] border border-slate-800 rounded p-2.5 overflow-x-auto">
+            <pre dir="ltr" className="text-xs font-mono text-emerald-300 bg-[#0F1624] border border-slate-800 rounded p-2.5 overflow-x-auto">
               {buildCmd}
             </pre>
 
@@ -295,15 +298,15 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
           </div>
 
           {/* Generated Files Tabs & Code Preview */}
-          <div className="rounded-lg border border-slate-800 bg-[#0B0F17] overflow-hidden">
-            <div className="px-3 py-2 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-[#111827]">
+          <div className="rounded-lg border border-slate-800/90 bg-[#090D16] overflow-hidden">
+            <div className="px-3 py-2 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2 bg-[#0F1624]">
               <div className="flex flex-wrap items-center gap-1">
                 {FILE_TABS.map((name) => (
                   <button
                     key={name}
                     type="button"
                     onClick={() => setActiveFile(name)}
-                    className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer transition-colors ${
+                    className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer transition-colors duration-150 ${
                       activeFile === name
                         ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
                         : 'text-slate-400 hover:text-slate-100'
@@ -319,7 +322,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                     <button
                       type="button"
                       onClick={() => handleDownloadSingleFile(activeFile, activeContent)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-200 transition-colors duration-150 cursor-pointer"
                     >
                       <FileJson className="w-3.5 h-3.5 text-blue-400" />
                       <span>{t.expo.downloadSingleFile}</span>
@@ -327,7 +330,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
                     <button
                       type="button"
                       onClick={() => handleCopy('activeFile', activeContent)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-200 transition-colors duration-150 cursor-pointer"
                     >
                       {copiedKey === 'activeFile' ? (
                         <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -357,13 +360,13 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-3.5 border-t border-slate-800 bg-[#111827] flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-t border-slate-800/90 bg-[#0F1624] flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {bundle?.files['eas.json'] && (
               <button
                 type="button"
                 onClick={() => handleDownloadSingleFile('eas.json', bundle.files['eas.json'])}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-mono text-slate-200 transition-colors duration-150 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 text-blue-400" />
                 <span>eas.json</span>
@@ -373,7 +376,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
               <button
                 type="button"
                 onClick={() => handleDownloadSingleFile('expo.json', bundle.files['expo.json'])}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-mono text-slate-200 transition-colors duration-150 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 text-blue-400" />
                 <span>expo.json</span>
@@ -386,7 +389,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
               type="button"
               disabled={isAnalyzing || !bundle}
               onClick={handleInspectInDoctor}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-100 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-slate-100 transition-colors duration-150 cursor-pointer"
             >
               {isAnalyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Stethoscope className="w-3.5 h-3.5 text-emerald-400" />}
               <span>{t.expo.inspectBtn}</span>
@@ -394,7 +397,7 @@ export function ExpoExportModal({ open, lang, initialSiteUrl, onClose, onInspect
 
             <a
               href={relativeDownloadUrl}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors duration-150 whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{t.expo.downloadZipBtn}</span>

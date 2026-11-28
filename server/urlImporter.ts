@@ -3,7 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import type { ParsedUploadResult } from './projectParser.ts';
 import { extractFromIndividualFiles, extractFromZipBuffer } from './projectParser.ts';
-import { MAX_ARCHIVE_BYTES } from './security.ts';
+import { MAX_ARCHIVE_BYTES, MAX_TOTAL_EXTRACTED_BYTES } from './security.ts';
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
   const parts = ip.split('.').map((n) => Number(n));
@@ -25,27 +25,47 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
 }
 
 function isPrivateOrReservedIp(ip: string): boolean {
-  const normalized = ip.trim().toLowerCase();
+  const zoneIdx = ip.indexOf('%');
+  const normalized = (zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip).replace(/^\[|\]$/g, '').trim().toLowerCase();
   if (net.isIPv4(normalized)) {
     return isPrivateOrReservedIpv4(normalized);
   }
   if (net.isIPv6(normalized)) {
-    if (normalized === '::' || normalized === '::1') return true;
+    if (normalized === '::' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:0' || normalized === '0:0:0:0:0:0:0:1') {
+      return true;
+    }
     if (normalized.startsWith('::ffff:')) {
       const mapped = normalized.slice('::ffff:'.length);
       if (net.isIPv4(mapped)) return isPrivateOrReservedIpv4(mapped);
     }
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // unique local fc00::/7
-    if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
-      return true; // link-local fe80::/10
+    if (normalized.startsWith('::') && net.isIPv4(normalized.slice(2))) {
+      return isPrivateOrReservedIpv4(normalized.slice(2));
     }
-    if (normalized.startsWith('ff')) return true; // multicast
+    if (
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd') || // unique local fc00::/7
+      normalized.startsWith('fe8') ||
+      normalized.startsWith('fe9') ||
+      normalized.startsWith('fea') ||
+      normalized.startsWith('feb') || // link-local fe80::/10
+      normalized.startsWith('ff') || // multicast ff00::/8
+      normalized.startsWith('100::') || // discard-only 100::/64
+      normalized.startsWith('64:ff9b:') || // NAT64 64:ff9b::/96
+      normalized.startsWith('2001:db8:') || // documentation
+      normalized.startsWith('2001:0:') || // Teredo
+      normalized.startsWith('2002:') // 6to4
+    ) {
+      return true;
+    }
     return false;
   }
   return true;
 }
 
 export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  if (rawUrl.length > 2048) {
+    throw new Error('Project URL is too long.');
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -57,11 +77,15 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
     throw new Error('Only https:// and http:// links are permitted.');
   }
 
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    throw new Error('Only standard HTTP (80) and HTTPS (443) ports are allowed.');
+  }
+
   if (parsed.username || parsed.password) {
     throw new Error('Embedded credentials in URLs are not allowed.');
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (
     !host ||
     host === 'localhost' ||
@@ -293,13 +317,26 @@ export async function importProjectFromUrl(
   ];
 
   const assetUrls = extractSameOriginAssetUrls(html, fetched.finalUrl);
-  for (const assetUrl of assetUrls) {
-    try {
-      const assetRes = await safeFetchPublic(assetUrl, { maxBytes: 2 * 1024 * 1024 });
-      const assetPath = new URL(assetUrl).pathname.replace(/^\/+/, '') || 'asset.txt';
-      inputs.push({ originalname: assetPath, buffer: assetRes.buffer });
-    } catch {
-      // skip individual unreachable asset cleanly
+  const CONCURRENCY = 5;
+  let cumulativeBytes = fetched.buffer.byteLength;
+  for (let i = 0; i < assetUrls.length; i += CONCURRENCY) {
+    if (cumulativeBytes >= MAX_TOTAL_EXTRACTED_BYTES) break;
+    const batch = assetUrls.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map(async (assetUrl) => {
+        const assetRes = await safeFetchPublic(assetUrl, { maxBytes: 2 * 1024 * 1024 });
+        const assetPath = new URL(assetUrl).pathname.replace(/^\/+/, '') || 'asset.txt';
+        return { originalname: assetPath, buffer: assetRes.buffer };
+      })
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        if (cumulativeBytes + item.value.buffer.byteLength > MAX_TOTAL_EXTRACTED_BYTES) {
+          break;
+        }
+        cumulativeBytes += item.value.buffer.byteLength;
+        inputs.push(item.value);
+      }
     }
   }
 

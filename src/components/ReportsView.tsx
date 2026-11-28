@@ -1,29 +1,159 @@
 import { jsPDF } from 'jspdf';
-import { Download, FileJson, FileText, Printer } from 'lucide-react';
+import {
+  Archive,
+  CheckCircle2,
+  Download,
+  FileArchive,
+  FileJson,
+  FileText,
+  History,
+  Printer,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { CATEGORY_LABELS, SEVERITY_LABELS, UI_TEXT, type Lang } from '../i18n/translations';
 import type { ProjectSummary } from '../types/project';
+import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 
 interface ReportsViewProps {
   project: ProjectSummary | null;
   lang: Lang;
+  isUploading?: boolean;
+  onDownloadFixedZip?: () => void;
+  onRefreshSession?: () => void;
+  onClearAuditLog?: () => void;
   onNavigateUpload: () => void;
+  onLoadSample?: () => void;
 }
 
-export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProps) {
+type ExportHistoryKind = 'generated' | 'applied' | 'zip';
+
+interface ExportHistoryEntry {
+  id: string;
+  kind: ExportHistoryKind;
+  timestamp: string;
+  target: string;
+  detail: string;
+  detailAr: string;
+}
+
+export function ReportsView({
+  project,
+  lang,
+  isUploading,
+  onDownloadFixedZip,
+  onRefreshSession,
+  onClearAuditLog,
+  onNavigateUpload,
+  onLoadSample,
+}: ReportsViewProps) {
   const t = UI_TEXT[lang];
+  const [historyFilter, setHistoryFilter] = useState<'all' | ExportHistoryKind>('all');
+  const [confirmClearAudit, setConfirmClearAudit] = useState(false);
+
+  useEffect(() => {
+    if (project?.id) {
+      onRefreshSession?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project?.id]);
+
+  const exportHistory = useMemo<ExportHistoryEntry[]>(() => {
+    if (!project) return [];
+    const safeZipName = `${project.name.replace(/[^a-zA-Z0-9._-]/g, '_')}-fixed.zip`;
+    const entries: ExportHistoryEntry[] = [];
+
+    let hasProposedAudit = false;
+    let hasAppliedAudit = false;
+
+    for (const item of project.auditLog) {
+      if (item.action === 'patch_proposed') {
+        hasProposedAudit = true;
+        entries.push({
+          id: item.id,
+          kind: 'generated',
+          timestamp: item.timestamp,
+          target: item.filePath || project.name,
+          detail: item.detail,
+          detailAr: item.detailAr,
+        });
+      } else if (item.action === 'patch_applied') {
+        hasAppliedAudit = true;
+        entries.push({
+          id: item.id,
+          kind: 'applied',
+          timestamp: item.timestamp,
+          target: item.filePath || project.name,
+          detail: item.detail,
+          detailAr: item.detailAr,
+        });
+      } else if (item.action === 'export') {
+        entries.push({
+          id: item.id,
+          kind: 'zip',
+          timestamp: item.timestamp,
+          target: safeZipName,
+          detail: item.detail,
+          detailAr: item.detailAr,
+        });
+      }
+    }
+
+    // Fallback: backfill from patch records if audit entries were absent
+    if (!hasProposedAudit || !hasAppliedAudit) {
+      for (const patch of project.patches) {
+        if (!hasProposedAudit) {
+          entries.push({
+            id: `gen_${patch.id}`,
+            kind: 'generated',
+            timestamp: patch.createdAt,
+            target: patch.filePath,
+            detail: `Generated proposed fix for ${patch.issueIds.length} issue(s) in ${patch.filePath}.`,
+            detailAr: `تم إنشاء تعديل مقترح لـ ${patch.issueIds.length} مشكلة في ${patch.filePath}.`,
+          });
+        }
+        if (!hasAppliedAudit && patch.status === 'applied' && patch.appliedAt) {
+          entries.push({
+            id: `app_${patch.id}`,
+            kind: 'applied',
+            timestamp: patch.appliedAt,
+            target: patch.filePath,
+            detail: `Applied patch to ${patch.filePath}. Retest status: ${patch.retestStatus ?? 'pending'}.`,
+            detailAr: `تم تطبيق الإصلاح على ${patch.filePath}. نتيجة إعادة الفحص: ${patch.retestStatus ?? 'pending'}.`,
+          });
+        }
+      }
+    }
+
+    return entries.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  }, [project]);
+
+  const historyCounts = useMemo(() => {
+    let generated = 0;
+    let applied = 0;
+    let zip = 0;
+    for (const item of exportHistory) {
+      if (item.kind === 'generated') generated += 1;
+      else if (item.kind === 'applied') applied += 1;
+      else if (item.kind === 'zip') zip += 1;
+    }
+    return { all: exportHistory.length, generated, applied, zip };
+  }, [exportHistory]);
+
+  const filteredHistory = useMemo(() => {
+    if (historyFilter === 'all') return exportHistory;
+    return exportHistory.filter((item) => item.kind === historyFilter);
+  }, [exportHistory, historyFilter]);
 
   if (!project) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-10 text-center space-y-4">
-        <p className="text-sm text-slate-400">{t.analysis.noProject}</p>
-        <button
-          type="button"
-          onClick={onNavigateUpload}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white cursor-pointer"
-        >
-          {t.actions.newProject}
-        </button>
-      </div>
+      <EmptyWorkspaceState
+        lang={lang}
+        onNavigateUpload={onNavigateUpload}
+        onLoadSample={onLoadSample}
+        isUploading={isUploading}
+      />
     );
   }
 
@@ -55,6 +185,7 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         appliedAt: p.appliedAt,
       })),
       auditLog: project.auditLog,
+      exportHistory,
     };
 
     const blob = new Blob([JSON.stringify(reportPayload, null, 2)], { type: 'application/json' });
@@ -310,10 +441,20 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {onDownloadFixedZip && (
+            <button
+              type="button"
+              onClick={onDownloadFixedZip}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-emerald-700/60 bg-emerald-950/35 hover:bg-emerald-900/45 text-xs font-semibold text-emerald-200 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Archive className="w-4 h-4 text-emerald-400" />
+              <span>{t.actions.downloadFixedZip}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleExportJson}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-medium text-slate-200 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
           >
             <FileJson className="w-4 h-4 text-blue-400" />
             <span>{t.actions.exportJson}</span>
@@ -321,7 +462,7 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
           <button
             type="button"
             onClick={handleExportPdf}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Download className="w-4 h-4" />
             <span>{t.actions.exportPdf}</span>
@@ -329,7 +470,7 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-medium text-slate-200 transition-colors duration-150 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Printer className="w-4 h-4" />
             <span>{t.actions.printReport}</span>
@@ -337,7 +478,7 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         </div>
       </div>
 
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-4">
+      <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-6 space-y-4">
         <div className="flex items-center gap-2 text-slate-100 font-semibold text-sm">
           <FileText className="w-4 h-4 text-blue-400" />
           <h3>{t.reports.sectionSummary}</h3>
@@ -366,13 +507,13 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-800 bg-[#111827] overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-800 font-semibold text-sm text-slate-100">
+      <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-800/90 font-semibold text-sm text-slate-100 tabular-nums">
           {t.reports.sectionIssues} ({project.issues.length})
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-start">
-            <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800">
+            <thead className="bg-[#0D131F] text-slate-400 border-b border-slate-800">
               <tr>
                 <th className="py-2.5 px-4 text-start">{lang === 'ar' ? 'الخطورة' : 'Severity'}</th>
                 <th className="py-2.5 px-4 text-start">{lang === 'ar' ? 'التصنيف' : 'Category'}</th>
@@ -383,7 +524,7 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {project.issues.map((iss) => (
-                <tr key={iss.id} className="align-top">
+                <tr key={iss.id} className="align-top hover:bg-slate-800/25">
                   <td className="py-3 px-4 font-medium whitespace-nowrap">
                     {SEVERITY_LABELS[iss.severity][lang]}
                   </td>
@@ -405,14 +546,14 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-3">
-        <h3 className="text-sm font-semibold text-slate-100">
+      <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-6 space-y-3">
+        <h3 className="text-sm font-semibold text-slate-100 tabular-nums">
           {t.reports.sectionPatches} ({project.patches.length})
         </h3>
         {project.patches.length === 0 ? (
           <p className="text-xs text-slate-500">—</p>
         ) : (
-          <div className="divide-y divide-slate-800">
+          <div className="divide-y divide-slate-800/80">
             {project.patches.map((p) => (
               <div key={p.id} className="py-3 space-y-1 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -429,18 +570,180 @@ export function ReportsView({ project, lang, onNavigateUpload }: ReportsViewProp
         )}
       </section>
 
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-6 space-y-3">
-        <h3 className="text-sm font-semibold text-slate-100">{t.reports.sectionAudit}</h3>
-        <div className="divide-y divide-slate-800/70 text-xs">
-          {project.auditLog.map((entry) => (
-            <div key={entry.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-slate-200">{lang === 'ar' ? entry.detailAr : entry.detail}</span>
-              <span className="font-mono text-slate-500 tabular-nums">
-                {new Date(entry.timestamp).toLocaleTimeString()}
-              </span>
+      {/* Dedicated Export History Section */}
+      <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4 text-blue-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-100 tabular-nums">
+                {t.reports.sectionExportHistory} ({exportHistory.length})
+              </h3>
             </div>
-          ))}
+            <p className="text-xs text-slate-400">{t.reports.exportHistorySubtitle}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 print:hidden">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#090D16] border border-slate-800 rounded-lg">
+              {(
+                [
+                  { id: 'all', label: t.reports.filterAll, count: historyCounts.all },
+                  { id: 'generated', label: t.reports.filterGenerated, count: historyCounts.generated },
+                  { id: 'applied', label: t.reports.filterApplied, count: historyCounts.applied },
+                  { id: 'zip', label: t.reports.filterZipExports, count: historyCounts.zip },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setHistoryFilter(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                    historyFilter === tab.id
+                      ? 'bg-[#131C2E] text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">{tab.count}</span>
+                </button>
+              ))}
+            </div>
+
+            {project.auditLog.length > 0 && onClearAuditLog && (
+              confirmClearAudit ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmClearAudit(false);
+                      onClearAuditLog();
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.confirmDelete}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAudit(false)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-300 whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.cancelDelete}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAudit(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 text-xs font-medium text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.actions.clearAuditLog}</span>
+                </button>
+              )
+            )}
+          </div>
         </div>
+
+        {filteredHistory.length === 0 ? (
+          <div className="p-6 text-xs text-slate-500 text-center">{t.reports.emptyExportHistory}</div>
+        ) : (
+          <div className="overflow-x-auto max-h-80 overflow-y-auto">
+            <table className="w-full text-xs text-start">
+              <thead className="bg-[#0D131F] text-slate-400 border-b border-slate-800 sticky top-0">
+                <tr>
+                  <th className="py-2.5 px-4 text-start font-medium">{t.reports.colTimestamp}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{t.reports.colEventType}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{t.reports.colTarget}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{t.reports.colDetails}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {filteredHistory.map((item) => {
+                  const formattedTime = new Date(item.timestamp).toLocaleString(
+                    lang === 'ar' ? 'ar-EG' : 'en-US',
+                    {
+                      year: 'numeric',
+                      month: 'short',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    }
+                  );
+
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-800/40 align-top">
+                      <td
+                        dir="ltr"
+                        className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap tabular-nums"
+                      >
+                        {formattedTime}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {item.kind === 'generated' && (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-amber-300">
+                            <Wrench className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t.reports.typeGenerated}</span>
+                          </span>
+                        )}
+                        {item.kind === 'applied' && (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t.reports.typeApplied}</span>
+                          </span>
+                        )}
+                        {item.kind === 'zip' && (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-blue-400">
+                            <FileArchive className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t.reports.typeZipExport}</span>
+                          </span>
+                        )}
+                      </td>
+                      <td dir="ltr" className="py-3 px-4 font-mono text-blue-400 whitespace-nowrap">
+                        {item.target}
+                      </td>
+                      <td className="py-3 px-4 text-slate-200">
+                        {lang === 'ar' ? item.detailAr : item.detail}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-slate-100">
+            {t.reports.sectionAudit} ({project.auditLog.length})
+          </h3>
+          {project.auditLog.length > 0 && onClearAuditLog && !confirmClearAudit && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearAudit(true)}
+              className="print:hidden inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 text-xs font-medium text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{t.actions.clearAuditLog}</span>
+            </button>
+          )}
+        </div>
+        {project.auditLog.length === 0 ? (
+          <p className="text-xs text-slate-500">{t.pipeline.noAuditEvents}</p>
+        ) : (
+          <div className="divide-y divide-slate-800/70 text-xs">
+            {project.auditLog.map((entry) => (
+              <div key={entry.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <span className="text-slate-200">{lang === 'ar' ? entry.detailAr : entry.detail}</span>
+                <span className="font-mono text-slate-500 tabular-nums">
+                  {new Date(entry.timestamp).toLocaleTimeString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

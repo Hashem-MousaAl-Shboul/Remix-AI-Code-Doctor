@@ -3,6 +3,8 @@ import AdmZip from 'adm-zip';
 import type { PatchRecord } from '../src/types/project.ts';
 import { generateAiFix, runAiDeepAnalysis } from './aiAnalyzer.ts';
 import { buildDependencyGraph, buildFileTree, computeLanguages } from './projectParser.ts';
+import { sanitizeArchiveEntryPath } from './security.ts';
+import { syncSavedProjectIfLinked } from './savedProjectsStore.ts';
 import { appendAuditLog, persistSessionState, type ProjectSession } from './sessionStore.ts';
 import { runStaticAnalysis } from './staticAnalyzer.ts';
 
@@ -16,6 +18,8 @@ export async function runFullProjectAnalysis(session: ProjectSession): Promise<v
     session.stageMessageAr = 'جاري تحليل الترابط والاعتماديات بين ملفات المشروع...';
 
     session.dependencies = buildDependencyGraph(session.workingFiles);
+    session.languages = computeLanguages(session.workingFiles);
+    session.fileTree = buildFileTree(Array.from(session.workingFiles.values()));
 
     session.stage = 'static_analysis';
     session.progress = 45;
@@ -48,7 +52,15 @@ export async function runFullProjectAnalysis(session: ProjectSession): Promise<v
       info: 4,
     };
 
-    const merged = [...staticIssues, ...aiResult.issues].sort((a, b) => {
+    const seen = new Set<string>();
+    const deduplicated = [...staticIssues, ...aiResult.issues].filter((issue) => {
+      const key = `${issue.filePath}:${issue.line}:${issue.category}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+    const merged = deduplicated.sort((a, b) => {
       const diff = (severityWeight[a.severity] ?? 9) - (severityWeight[b.severity] ?? 9);
       if (diff !== 0) return diff;
       return a.filePath.localeCompare(b.filePath) || a.line - b.line;
@@ -67,6 +79,7 @@ export async function runFullProjectAnalysis(session: ProjectSession): Promise<v
       `تم فحص ${session.workingFiles.size} ملفاً واكتشاف ${merged.length} مشكلة (${staticIssues.length} فحص ساكن، ${aiResult.issues.length} ذكاء اصطناعي).`
     );
     persistSessionState(session);
+    syncSavedProjectIfLinked(session);
   } catch (err: any) {
     session.stage = 'failed';
     session.progress = 0;
@@ -161,11 +174,13 @@ export function applyPatchAndRetest(session: ProjectSession, patchId: string): P
     throw new Error(`File "${patch.filePath}" no longer exists in working copy.`);
   }
 
-  patch.originalContent = existingFile.content;
+  if (existingFile.content !== patch.originalContent) {
+    throw new Error(
+      `File "${patch.filePath}" was modified after this patch was generated. Generate a fresh patch for the latest file version.`
+    );
+  }
 
-  const beforeStatic = runStaticAnalysis(session.workingFiles, session.dependencies).filter(
-    (i) => i.filePath === patch.filePath
-  );
+  const beforeStaticAll = runStaticAnalysis(session.workingFiles, session.dependencies);
 
   const updatedLines = patch.proposedContent.length === 0 ? 0 : patch.proposedContent.split(/\r?\n/).length;
   session.workingFiles.set(patch.filePath, {
@@ -186,9 +201,13 @@ export function applyPatchAndRetest(session: ProjectSession, patchId: string): P
     const afterStaticAll = runStaticAnalysis(session.workingFiles, session.dependencies);
     const afterStaticOnFile = afterStaticAll.filter((i) => i.filePath === patch.filePath);
 
-    const beforeKeys = new Set(beforeStatic.map((i) => `${i.category}:${i.title}`));
-    const newlyIntroduced = afterStaticOnFile.filter((i) => !beforeKeys.has(`${i.category}:${i.title}`));
+    const beforeProjectKeys = new Set(beforeStaticAll.map((i) => `${i.filePath}:${i.category}:${i.title}`));
+    const newlyIntroduced = afterStaticAll.filter((i) => {
+      if (beforeProjectKeys.has(`${i.filePath}:${i.category}:${i.title}`)) return false;
+      return i.filePath === patch.filePath || i.relatedFiles.includes(patch.filePath);
+    });
 
+    let targetedStaticRemaining = 0;
     for (const issue of session.issues) {
       if (patch.issueIds.includes(issue.id)) {
         const stillPresentStatic =
@@ -197,6 +216,17 @@ export function applyPatchAndRetest(session: ProjectSession, patchId: string): P
         if (!stillPresentStatic) {
           issue.status = 'fixed';
           issue.patchId = patch.id;
+        } else {
+          targetedStaticRemaining++;
+        }
+      } else if (issue.filePath === patch.filePath && issue.source === 'static' && issue.status === 'open') {
+        // Keep line/snippet synced for remaining open static issues in the edited file
+        const matchingAfter = afterStaticOnFile.find(
+          (s) => s.category === issue.category && s.title === issue.title
+        );
+        if (matchingAfter) {
+          issue.line = matchingAfter.line;
+          issue.codeSnippet = matchingAfter.codeSnippet;
         }
       }
     }
@@ -206,12 +236,18 @@ export function applyPatchAndRetest(session: ProjectSession, patchId: string): P
       for (const ni of newlyIntroduced) {
         if (!existingIds.has(`${ni.filePath}:${ni.line}:${ni.title}`)) {
           session.issues.unshift(ni);
+          existingIds.add(`${ni.filePath}:${ni.line}:${ni.title}`);
         }
       }
       patch.retestStatus = 'failed';
       patch.newIssuesCount = newlyIntroduced.length;
       patch.retestMessage = `Re-test detected ${newlyIntroduced.length} new static issue(s) after applying fix in ${patch.filePath}.`;
-      patch.retestMessageAr = `أظهرت إعادة الاختبار ظهور ${newlyIntroduced.length} مشكلة جديدة في ${patch.filePath} بعد تطبيق التعديل.`;
+      patch.retestMessageAr = `أظهرت إعادة الاختبار ظهور ${newlyIntroduced.length} مشكلة جديدة بعد تطبيق التعديل على ${patch.filePath}.`;
+    } else if (targetedStaticRemaining > 0) {
+      patch.retestStatus = 'warnings';
+      patch.newIssuesCount = 0;
+      patch.retestMessage = `Patch applied, but ${targetedStaticRemaining} targeted static issue(s) remain detected in ${patch.filePath}.`;
+      patch.retestMessageAr = `تم تطبيق التعديل، لكن ما زالت ${targetedStaticRemaining} مشكلة مستهدفة قائمة في ${patch.filePath}.`;
     } else if (afterStaticOnFile.length > 0) {
       patch.retestStatus = 'warnings';
       patch.newIssuesCount = 0;
@@ -243,6 +279,7 @@ export function applyPatchAndRetest(session: ProjectSession, patchId: string): P
     patch.filePath
   );
   persistSessionState(session);
+  syncSavedProjectIfLinked(session);
 
   return patch;
 }
@@ -253,8 +290,25 @@ export function rollbackPatch(session: ProjectSession, patchId: string): PatchRe
     throw new Error('Patch not found.');
   }
 
+  const rolledIssueIds = new Set<string>(patch.issueIds);
   const existingFile = session.workingFiles.get(patch.filePath);
+
   if (existingFile && patch.status === 'applied') {
+    // Also revert any newer applied patches on the same file so workingFiles and patch records stay consistent
+    const targetAppliedAt = patch.appliedAt ? Date.parse(patch.appliedAt) : 0;
+    for (const other of session.patches) {
+      if (
+        other.id !== patch.id &&
+        other.filePath === patch.filePath &&
+        other.status === 'applied' &&
+        (other.appliedAt ? Date.parse(other.appliedAt) : 0) >= targetAppliedAt
+      ) {
+        other.status = 'rolled_back';
+        other.retestStatus = 'pending';
+        for (const id of other.issueIds) rolledIssueIds.add(id);
+      }
+    }
+
     const lines = patch.originalContent.length === 0 ? 0 : patch.originalContent.split(/\r?\n/).length;
     session.workingFiles.set(patch.filePath, {
       ...existingFile,
@@ -263,14 +317,18 @@ export function rollbackPatch(session: ProjectSession, patchId: string): PatchRe
       size: Buffer.byteLength(patch.originalContent, 'utf8'),
     });
     session.dependencies = buildDependencyGraph(session.workingFiles);
+    session.languages = computeLanguages(session.workingFiles);
     session.fileTree = buildFileTree(Array.from(session.workingFiles.values()));
   }
 
   patch.status = 'rolled_back';
   patch.retestStatus = 'pending';
+  patch.retestMessage = undefined;
+  patch.retestMessageAr = undefined;
+  patch.newIssuesCount = undefined;
 
   for (const issue of session.issues) {
-    if (patch.issueIds.includes(issue.id) && issue.status === 'fixed') {
+    if (rolledIssueIds.has(issue.id) && issue.status === 'fixed') {
       issue.status = 'open';
       issue.patchId = undefined;
     }
@@ -284,6 +342,7 @@ export function rollbackPatch(session: ProjectSession, patchId: string): PatchRe
     patch.filePath
   );
   persistSessionState(session);
+  syncSavedProjectIfLinked(session);
 
   return patch;
 }
@@ -299,6 +358,7 @@ export interface CiCdTestReport {
 
 export function runCiCdTestSuite(session: ProjectSession): CiCdTestReport {
   session.dependencies = buildDependencyGraph(session.workingFiles);
+  session.languages = computeLanguages(session.workingFiles);
   session.fileTree = buildFileTree(Array.from(session.workingFiles.values()));
 
   const latestStatic = runStaticAnalysis(session.workingFiles, session.dependencies);
@@ -362,12 +422,16 @@ export function rollbackAllPatches(session: ProjectSession): number {
     Array.from(session.originalFiles.entries()).map(([k, v]) => [k, { ...v }])
   );
   session.dependencies = buildDependencyGraph(session.workingFiles);
+  session.languages = computeLanguages(session.workingFiles);
   session.fileTree = buildFileTree(Array.from(session.workingFiles.values()));
 
   for (const patch of session.patches) {
     if (patch.status === 'applied') {
       patch.status = 'rolled_back';
       patch.retestStatus = 'pending';
+      patch.retestMessage = undefined;
+      patch.retestMessageAr = undefined;
+      patch.newIssuesCount = undefined;
       rolledCount++;
     }
   }
@@ -386,19 +450,24 @@ export function rollbackAllPatches(session: ProjectSession): number {
     `تم تنفيذ التراجع الشامل: استعادة ${session.originalFiles.size} ملفاً أصلياً وإلغاء ${rolledCount} تعديلات مطبقة.`
   );
   persistSessionState(session);
+  syncSavedProjectIfLinked(session);
   return rolledCount;
 }
 
 export function buildPatchedZipBuffer(session: ProjectSession): Buffer {
   const zip = new AdmZip();
+  let exportedCount = 0;
   for (const file of session.workingFiles.values()) {
-    zip.addFile(file.path, Buffer.from(file.content, 'utf8'));
+    const safePath = sanitizeArchiveEntryPath(file.path);
+    if (!safePath) continue;
+    zip.addFile(safePath, Buffer.from(file.content, 'utf8'));
+    exportedCount++;
   }
   appendAuditLog(
     session,
     'export',
-    `Exported patched project archive (${session.workingFiles.size} files).`,
-    `تم تنزيل نسخة المشروع بعد الإصلاح (${session.workingFiles.size} ملفاً).`
+    `Exported patched project archive (${exportedCount} files).`,
+    `تم تنزيل نسخة المشروع بعد الإصلاح (${exportedCount} ملفاً).`
   );
   persistSessionState(session);
   return zip.toBuffer();

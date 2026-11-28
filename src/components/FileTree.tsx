@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { CodeIssue, FileTreeNode } from '../types/project';
 
 interface FileTreeProps {
@@ -27,7 +27,7 @@ export function FileTree({ nodes, selectedPath, issuesByFile, onSelectFile, dept
   );
 }
 
-function FileTreeRow({
+const FileTreeRow = memo(function FileTreeRow({
   node,
   selectedPath,
   issuesByFile,
@@ -104,4 +104,4 @@ function FileTreeRow({
       )}
     </button>
   );
-}
+});

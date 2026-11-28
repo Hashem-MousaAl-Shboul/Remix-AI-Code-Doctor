@@ -42,6 +42,35 @@ export default defineConfig(() => {
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
+    build: {
+      target: 'es2022',
+      sourcemap: false,
+      chunkSizeWarningLimit: 900,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            const normalized = id.replace(/\\/g, '/');
+            if (!normalized.includes('/node_modules/')) return undefined;
+            if (normalized.includes('/node_modules/react/') || normalized.includes('/node_modules/react-dom/') || normalized.includes('/node_modules/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (normalized.includes('/node_modules/@monaco-editor/') || normalized.includes('/node_modules/monaco-editor/')) {
+              return 'vendor-monaco';
+            }
+            if (normalized.includes('/node_modules/d3') || normalized.includes('/node_modules/internmap')) {
+              return 'vendor-d3';
+            }
+            if (normalized.includes('/node_modules/jspdf')) {
+              return 'vendor-pdf';
+            }
+            if (normalized.includes('/node_modules/lucide-react')) {
+              return 'vendor-icons';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     preview: {
       host: true,
       port: 3000,

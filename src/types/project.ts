@@ -155,6 +155,7 @@ export type AnalysisJobStage =
 
 export interface ProjectSummary {
   id: string;
+  savedProjectId?: string;
   workspaceToken?: string;
   name: string;
   uploadType: 'zip' | 'files';
@@ -184,6 +185,32 @@ export interface ProjectSummary {
   auditLog: AuditLogEntry[];
 }
 
+export interface SavedProjectFileMeta {
+  path: string;
+  name: string;
+  size: number;
+  language: string;
+  lines: number;
+}
+
+export interface SavedProjectSummary {
+  id: string;
+  sourceSessionId: string;
+  name: string;
+  uploadType: 'zip' | 'files';
+  totalSize: number;
+  fileCount: number;
+  totalLines: number;
+  languages: { name: string; files: number; percentage: number }[];
+  frameworks: string[];
+  qualityScore: number;
+  openIssuesCount: number;
+  fixedCount: number;
+  savedAt: string;
+  updatedAt: string;
+  files: SavedProjectFileMeta[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -191,3 +218,4 @@ export interface ChatMessage {
   referencedFiles?: string[];
   timestamp: string;
 }
+

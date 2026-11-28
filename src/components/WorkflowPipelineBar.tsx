@@ -112,7 +112,7 @@ export function WorkflowPipelineBar({
   ];
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-[#0D1412] p-5 space-y-5">
+    <section className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-5 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">{t.pipeline.title}</h2>
@@ -124,7 +124,7 @@ export function WorkflowPipelineBar({
             type="button"
             disabled={isRunningCi}
             onClick={onRunCiTests}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors duration-150 cursor-pointer whitespace-nowrap"
           >
             {isRunningCi ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
             <span>{t.pipeline.runCiBtn}</span>
@@ -135,7 +135,7 @@ export function WorkflowPipelineBar({
               type="button"
               disabled={isRollingBackAll}
               onClick={onRollbackAll}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-700/70 bg-amber-950/40 hover:bg-amber-900/50 disabled:opacity-50 text-xs font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-700/60 bg-amber-950/35 hover:bg-amber-900/45 disabled:opacity-50 text-xs font-medium text-amber-200 transition-colors duration-150 cursor-pointer whitespace-nowrap"
             >
               {isRollingBackAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
               <span>{t.pipeline.rollbackAllBtn}</span>
@@ -145,12 +145,12 @@ export function WorkflowPipelineBar({
       </div>
 
       {/* Connected 5-Stage Pipeline Nodes */}
-      <div className="relative overflow-x-auto pb-2">
+      <div className="relative overflow-x-auto pb-1">
         <div className="min-w-[620px] grid grid-cols-5 items-start relative">
-          {/* Connecting emerald line behind circles */}
+          {/* Connecting hairline track behind stage tiles */}
           <div
             aria-hidden="true"
-            className="absolute top-8 left-[10%] right-[10%] h-0.5 bg-emerald-500/45 pointer-events-none"
+            className="absolute top-6 left-[10%] right-[10%] h-px bg-slate-800 pointer-events-none"
           />
 
           {stages.map((stage) => {
@@ -162,40 +162,33 @@ export function WorkflowPipelineBar({
                 onClick={stage.onClick}
                 className="group relative flex flex-col items-center text-center gap-2.5 px-2 cursor-pointer focus:outline-none"
               >
-                <div className="relative">
-                  <div
-                    className={`w-16 h-16 rounded-full border-2 flex items-center justify-center transition-transform group-hover:scale-105 bg-[#121817] ${
-                      stage.verified
-                        ? 'border-emerald-400 text-slate-100'
-                        : stage.active
-                        ? 'border-emerald-500/70 text-slate-200'
-                        : 'border-slate-700 text-slate-400'
-                    }`}
-                  >
-                    {stage.id === 'tests' && isRunningCi ? (
-                      <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
-                    ) : stage.id === 'rollback' && isRollingBackAll ? (
-                      <Loader2 className="w-6 h-6 animate-spin text-amber-400" />
-                    ) : (
-                      <Icon className="w-6 h-6" />
-                    )}
-                  </div>
-
-                  {/* Top-corner emerald check indicator */}
-                  <span
-                    className={`absolute -top-0.5 -right-0.5 w-5 h-5 rounded-full flex items-center justify-center border border-[#0D1412] ${
-                      stage.verified ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
-                    }`}
-                  >
-                    <Check className="w-3 h-3 stroke-[3]" />
-                  </span>
+                <div
+                  className={`w-12 h-12 rounded-xl border flex items-center justify-center transition-colors duration-150 bg-[#090D16] ${
+                    stage.verified
+                      ? 'border-emerald-500/60 text-emerald-400 group-hover:border-emerald-400'
+                      : stage.active
+                      ? 'border-blue-500/50 text-blue-300 group-hover:border-blue-400'
+                      : 'border-slate-800 text-slate-400 group-hover:border-slate-700 group-hover:text-slate-200'
+                  }`}
+                >
+                  {stage.id === 'tests' && isRunningCi ? (
+                    <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+                  ) : stage.id === 'rollback' && isRollingBackAll ? (
+                    <Loader2 className="w-5 h-5 animate-spin text-amber-400" />
+                  ) : (
+                    <Icon className="w-5 h-5" />
+                  )}
                 </div>
 
                 <div className="space-y-0.5">
-                  <div dir="ltr" className="text-xs sm:text-sm font-semibold text-slate-100 group-hover:text-emerald-300 transition-colors">
-                    {stage.title}
+                  <div
+                    dir="ltr"
+                    className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-100 group-hover:text-blue-300 transition-colors duration-150"
+                  >
+                    <span>{stage.title}</span>
+                    {stage.verified && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
                   </div>
-                  <div className="text-[11px] text-slate-400 font-mono">{stage.subtitle}</div>
+                  <div className="text-[11px] text-slate-400 font-mono tabular-nums">{stage.subtitle}</div>
                 </div>
               </button>
             );
@@ -205,7 +198,7 @@ export function WorkflowPipelineBar({
 
       {lastCiReport && (
         <div
-          className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+          className={`p-3.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
             lastCiReport.passed
               ? 'border-emerald-800/60 bg-emerald-950/25 text-emerald-200'
               : 'border-amber-800/60 bg-amber-950/25 text-amber-200'
@@ -220,7 +213,7 @@ export function WorkflowPipelineBar({
               ? `CI/CD suite passed across ${lastCiReport.totalFilesChecked} files with 0 critical/high errors.`
               : `Checked ${lastCiReport.totalFilesChecked} files: ${lastCiReport.criticalOrHighCount} critical/high issue(s) and ${lastCiReport.unresolvedDependencies} unresolved import(s).`}
           </span>
-          <span className="font-mono text-[11px] opacity-80">
+          <span className="font-mono text-[11px] opacity-80 tabular-nums">
             {new Date(lastCiReport.checkedAt).toLocaleTimeString()}
           </span>
         </div>

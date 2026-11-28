@@ -1,24 +1,42 @@
-import { Activity, AlertTriangle, CheckCircle2, FileCode, GitBranch, Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  FileCode,
+  GitBranch,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
 import { useState } from 'react';
 import type { CiCdTestReport } from '../api/client';
 import { UI_TEXT, type Lang } from '../i18n/translations';
+import type { IssuesPresetFilter } from '../types/navigation';
 import type { ProjectSummary } from '../types/project';
+import { EmptyWorkspaceState } from './EmptyWorkspaceState';
+import { ProjectTreemap } from './ProjectTreemap';
 import { WorkflowPipelineBar } from './WorkflowPipelineBar';
 
 interface AnalysisDashboardViewProps {
   project: ProjectSummary | null;
   lang: Lang;
+  isUploading?: boolean;
   isRunningCi: boolean;
   isRollingBackAll: boolean;
   lastCiReport: CiCdTestReport | null;
   onReanalyze: () => void;
   onSelectFile: (path: string) => void;
-  onNavigateIssues: () => void;
+  onNavigateIssues: (preset?: Omit<IssuesPresetFilter, 'nonce'>) => void;
+  onNavigateEditor?: () => void;
   onNavigateAutoFix: () => void;
   onNavigateReports: () => void;
   onNavigateUpload: () => void;
+  onLoadSample?: () => void;
   onRunCiTests: () => void;
   onRollbackAll: () => void;
+  onClearAuditLog?: () => void;
+  onDeleteWorkspace?: (deleteSaved?: boolean) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -30,33 +48,36 @@ function formatBytes(bytes: number): string {
 export function AnalysisDashboardView({
   project,
   lang,
+  isUploading,
   isRunningCi,
   isRollingBackAll,
   lastCiReport,
   onReanalyze,
   onSelectFile,
   onNavigateIssues,
+  onNavigateEditor,
   onNavigateAutoFix,
   onNavigateReports,
   onNavigateUpload,
+  onLoadSample,
   onRunCiTests,
   onRollbackAll,
+  onClearAuditLog,
+  onDeleteWorkspace,
 }: AnalysisDashboardViewProps) {
   const t = UI_TEXT[lang];
   const [depFilter, setDepFilter] = useState<'all' | 'unresolved'>('all');
+  const [confirmClearAudit, setConfirmClearAudit] = useState(false);
+  const [confirmDeleteWs, setConfirmDeleteWs] = useState(false);
 
   if (!project) {
     return (
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-10 text-center space-y-4">
-        <p className="text-sm text-slate-400">{t.analysis.noProject}</p>
-        <button
-          type="button"
-          onClick={onNavigateUpload}
-          className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white transition-colors cursor-pointer"
-        >
-          {t.actions.newProject}
-        </button>
-      </div>
+      <EmptyWorkspaceState
+        lang={lang}
+        onNavigateUpload={onNavigateUpload}
+        onLoadSample={onLoadSample}
+        isUploading={isUploading}
+      />
     );
   }
 
@@ -64,15 +85,60 @@ export function AnalysisDashboardView({
   const filteredDeps =
     depFilter === 'unresolved' ? project.dependencies.filter((d) => !d.resolved) : project.dependencies;
 
-  const metricCards = [
-    { label: t.analysis.metrics.total, value: project.metrics.totalIssues, tone: 'text-slate-100' },
-    { label: t.analysis.metrics.critical, value: project.metrics.critical, tone: 'text-red-400' },
-    { label: t.analysis.metrics.high, value: project.metrics.high, tone: 'text-orange-400' },
-    { label: t.analysis.metrics.medium, value: project.metrics.medium, tone: 'text-amber-400' },
-    { label: t.analysis.metrics.low, value: project.metrics.low, tone: 'text-blue-400' },
-    { label: t.analysis.metrics.security, value: project.metrics.securityCount, tone: 'text-rose-400' },
-    { label: t.analysis.metrics.fixed, value: project.metrics.fixedCount, tone: 'text-emerald-400' },
-    { label: t.analysis.metrics.quality, value: `${project.metrics.qualityScore}%`, tone: 'text-emerald-300' },
+  const metricCards: {
+    label: string;
+    value: number | string;
+    tone: string;
+    preset: Omit<IssuesPresetFilter, 'nonce'>;
+  }[] = [
+    {
+      label: t.analysis.metrics.total,
+      value: project.metrics.totalIssues,
+      tone: 'text-slate-100',
+      preset: { severity: 'all', category: 'all', status: 'all' },
+    },
+    {
+      label: t.analysis.metrics.critical,
+      value: project.metrics.critical,
+      tone: 'text-red-400',
+      preset: { severity: 'critical', category: 'all', status: 'open' },
+    },
+    {
+      label: t.analysis.metrics.high,
+      value: project.metrics.high,
+      tone: 'text-orange-400',
+      preset: { severity: 'high', category: 'all', status: 'open' },
+    },
+    {
+      label: t.analysis.metrics.medium,
+      value: project.metrics.medium,
+      tone: 'text-amber-400',
+      preset: { severity: 'medium', category: 'all', status: 'open' },
+    },
+    {
+      label: t.analysis.metrics.low,
+      value: project.metrics.low,
+      tone: 'text-blue-400',
+      preset: { severity: 'low', category: 'all', status: 'open' },
+    },
+    {
+      label: t.analysis.metrics.security,
+      value: project.metrics.securityCount,
+      tone: 'text-rose-400',
+      preset: { severity: 'all', category: 'security', status: 'open' },
+    },
+    {
+      label: t.analysis.metrics.fixed,
+      value: project.metrics.fixedCount,
+      tone: 'text-emerald-400',
+      preset: { severity: 'all', category: 'all', status: 'fixed' },
+    },
+    {
+      label: t.analysis.metrics.quality,
+      value: `${project.metrics.qualityScore}%`,
+      tone: 'text-emerald-300',
+      preset: { severity: 'all', category: 'all', status: 'open' },
+    },
   ];
 
   return (
@@ -84,7 +150,7 @@ export function AnalysisDashboardView({
         isRunningCi={isRunningCi}
         isRollingBackAll={isRollingBackAll}
         lastCiReport={lastCiReport}
-        onOpenBacklog={onNavigateIssues}
+        onOpenBacklog={() => onNavigateIssues()}
         onOpenReview={onNavigateAutoFix}
         onRunCiTests={onRunCiTests}
         onOpenObservability={onNavigateReports}
@@ -92,7 +158,7 @@ export function AnalysisDashboardView({
       />
 
       {/* Pipeline Status Header */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
+      <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5">
@@ -108,27 +174,71 @@ export function AnalysisDashboardView({
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <button
               type="button"
               disabled={isRunning}
               onClick={onReanalyze}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-slate-200 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? 'animate-spin' : ''}`} />
               <span>{t.actions.reanalyze}</span>
             </button>
+            {onNavigateEditor && (
+              <button
+                type="button"
+                onClick={onNavigateEditor}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs font-medium text-slate-200 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileCode className="w-3.5 h-3.5 text-blue-400" />
+                <span>{t.nav.editor}</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={onNavigateIssues}
-              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => onNavigateIssues()}
+              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {t.nav.issues}
             </button>
+            {onDeleteWorkspace && (
+              confirmDeleteWs ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteWs(false);
+                      onDeleteWorkspace(false);
+                    }}
+                    className="px-2.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.confirmDelete}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteWs(false)}
+                    className="px-2.5 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-300 whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.cancelDelete}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteWs(true)}
+                  title={t.actions.cleanDelete}
+                  aria-label={t.actions.cleanDelete}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 text-xs font-medium text-slate-300 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.actions.cleanDelete}</span>
+                </button>
+              )
+            )}
           </div>
         </div>
 
-        <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+        <div className="w-full h-2 bg-[#090D16] border border-slate-800/80 rounded-full overflow-hidden">
           <div
             className="h-full bg-blue-500 transition-all duration-300"
             style={{ width: `${project.progress}%` }}
@@ -180,19 +290,27 @@ export function AnalysisDashboardView({
         </div>
       )}
 
-      {/* 8-Column Metrics Strip */}
+      {/* 8-Column Interactive Metrics Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
         {metricCards.map((m) => (
-          <div key={m.label} className="rounded-xl border border-slate-800 bg-[#111827] p-4 space-y-1.5">
+          <button
+            key={m.label}
+            type="button"
+            onClick={() => onNavigateIssues(m.preset)}
+            className="rounded-xl border border-slate-800/90 bg-[#0F1624] hover:bg-[#131C2E]/85 hover:border-slate-700 focus:outline-none focus-visible:border-blue-500 p-4 space-y-1.5 text-start transition-colors duration-150 cursor-pointer"
+          >
             <div className="text-xs text-slate-400 truncate">{m.label}</div>
             <div className={`text-2xl font-bold font-mono tabular-nums ${m.tone}`}>{m.value}</div>
-          </div>
+          </button>
         ))}
       </div>
 
+      {/* D3 Project File Treemap (Size = LOC, Color = Issue Count) */}
+      <ProjectTreemap project={project} lang={lang} onSelectFile={onSelectFile} />
+
       {/* Stack & Languages Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-5 space-y-4">
           <h3 className="text-sm font-semibold text-slate-100">{t.analysis.languages}</h3>
           {project.languages.length === 0 ? (
             <p className="text-xs text-slate-500">—</p>
@@ -206,7 +324,7 @@ export function AnalysisDashboardView({
                       {l.files} {lang === 'ar' ? 'ملفات' : 'files'} · {l.percentage}%
                     </span>
                   </div>
-                  <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div className="h-1.5 w-full bg-[#090D16] rounded-full overflow-hidden">
                     <div className="h-full bg-blue-500" style={{ width: `${l.percentage}%` }} />
                   </div>
                 </div>
@@ -215,13 +333,15 @@ export function AnalysisDashboardView({
           )}
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-[#111827] p-5 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-100">{t.analysis.frameworks}</h3>
-          <div className="text-sm text-slate-300 leading-relaxed">
-            {project.frameworks.length > 0 ? project.frameworks.join(' · ') : lang === 'ar' ? 'مشروع برمجي عام' : 'General Source Project'}
+        <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] p-5 space-y-4 flex flex-col justify-between">
+          <div className="space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">{t.analysis.frameworks}</h3>
+            <div className="text-sm text-slate-300 leading-relaxed">
+              {project.frameworks.length > 0 ? project.frameworks.join(' · ') : lang === 'ar' ? 'مشروع برمجي عام' : 'General Source Project'}
+            </div>
           </div>
           {project.ignoredDirsMatched.length > 0 && (
-            <div className="pt-3 border-t border-slate-800 space-y-1.5">
+            <div className="pt-3 border-t border-slate-800/80 space-y-1.5">
               <div className="text-xs font-medium text-slate-400">{t.analysis.ignoredDirs}</div>
               <div className="text-xs font-mono text-slate-500">{project.ignoredDirsMatched.join(', ')}</div>
             </div>
@@ -230,20 +350,20 @@ export function AnalysisDashboardView({
       </div>
 
       {/* Inter-file Dependency Graph */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-slate-800">
+      <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-slate-800/90">
           <div className="flex items-center gap-2">
             <GitBranch className="w-4 h-4 text-blue-400 shrink-0" />
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-slate-100 tabular-nums">
               {t.analysis.dependencies} ({project.dependencies.length})
             </h3>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-lg border border-slate-800">
+          <div className="flex items-center gap-1 p-1 bg-[#090D16] rounded-lg border border-slate-800">
             <button
               type="button"
               onClick={() => setDepFilter('all')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                depFilter === 'all' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                depFilter === 'all' ? 'bg-[#131C2E] text-slate-100' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               {t.analysis.allEdges}
@@ -251,8 +371,8 @@ export function AnalysisDashboardView({
             <button
               type="button"
               onClick={() => setDepFilter('unresolved')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                depFilter === 'unresolved' ? 'bg-slate-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                depFilter === 'unresolved' ? 'bg-[#131C2E] text-slate-100' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               {t.analysis.unresolvedOnly}
@@ -273,7 +393,7 @@ export function AnalysisDashboardView({
         ) : (
           <div className="overflow-x-auto max-h-80 overflow-y-auto">
             <table className="w-full text-xs text-start">
-              <thead className="bg-slate-900/70 text-slate-400 border-b border-slate-800 sticky top-0">
+              <thead className="bg-[#0D131F] text-slate-400 border-b border-slate-800 sticky top-0">
                 <tr>
                   <th className="py-2.5 px-4 font-medium text-start">{lang === 'ar' ? 'الملف المصدر' : 'Source File'}</th>
                   <th className="py-2.5 px-4 font-medium text-start">{lang === 'ar' ? 'المسار المستورد' : 'Import Specifier'}</th>
@@ -316,21 +436,56 @@ export function AnalysisDashboardView({
       </div>
 
       {/* Live Observability & Audit Stream */}
-      <div className="rounded-xl border border-slate-800 bg-[#111827] overflow-hidden">
-        <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-slate-800">
+      <div className="rounded-xl border border-slate-800/90 bg-[#0F1624] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 border-b border-slate-800/90">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-slate-100 tabular-nums">
               {t.pipeline.observabilityTitle} ({project.auditLog.length})
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={onNavigateReports}
-            className="text-xs font-medium text-blue-400 hover:text-blue-300 cursor-pointer"
-          >
-            {t.nav.reports}
-          </button>
+          <div className="flex items-center gap-2">
+            {project.auditLog.length > 0 && onClearAuditLog && (
+              confirmClearAudit ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmClearAudit(false);
+                      onClearAuditLog();
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.confirmDelete}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAudit(false)}
+                    className="px-2.5 py-1 rounded-md border border-slate-700/80 bg-[#131C2E] hover:bg-slate-800 text-xs text-slate-300 whitespace-nowrap cursor-pointer"
+                  >
+                    {t.savedProjects.cancelDelete}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAudit(true)}
+                  title={t.actions.clearAuditLog}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700/80 bg-[#131C2E] hover:border-red-700/60 hover:text-red-300 text-xs font-medium text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.actions.clearAuditLog}</span>
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={onNavigateReports}
+              className="text-xs font-medium text-blue-400 hover:text-blue-300 transition-colors duration-150 cursor-pointer whitespace-nowrap"
+            >
+              {t.nav.reports}
+            </button>
+          </div>
         </div>
 
         {project.auditLog.length === 0 ? (
@@ -343,7 +498,7 @@ export function AnalysisDashboardView({
                   <div className="text-slate-200">{lang === 'ar' ? entry.detailAr : entry.detail}</div>
                   {entry.filePath && <div className="font-mono text-[11px] text-blue-400">{entry.filePath}</div>}
                 </div>
-                <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                <span className="font-mono text-[11px] text-slate-500 shrink-0 tabular-nums">
                   {new Date(entry.timestamp).toLocaleTimeString()}
                 </span>
               </div>

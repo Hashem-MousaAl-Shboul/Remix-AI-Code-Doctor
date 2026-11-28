@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { NextFunction, Request, Response } from 'express';
 
 export const MAX_ARCHIVE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MB
+export const MAX_TOTAL_EXTRACTED_BYTES = 50 * 1024 * 1024; // 50 MB decompression budget
 export const MAX_PROJECT_FILES = 500;
+export const MAX_ZIP_ENTRIES = 2500;
 
 export const DEFAULT_IGNORED_DIRS = [
   'node_modules',
@@ -94,9 +97,12 @@ const BINARY_ASSET_EXTENSIONS = new Set([
 ]);
 
 export function sanitizeArchiveEntryPath(rawPath: string, virtualBaseDir = '/virtual-workspace'): string | null {
-  if (!rawPath || rawPath.includes('\0')) return null;
+  if (!rawPath || /[\x00-\x1f\x7f]/.test(rawPath)) return null;
 
-  // Normalize Windows separators and strip leading slashes/dots
+  // Reject Windows drive letter paths (e.g. C:\...) or UNC paths (\\server\share)
+  if (/^[A-Za-z]:/.test(rawPath) || rawPath.startsWith('\\\\')) return null;
+
+  // Normalize Windows separators and strip leading slashes
   const unixNormalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!unixNormalized || unixNormalized === '.' || unixNormalized === '..') return null;
 
@@ -104,7 +110,7 @@ export function sanitizeArchiveEntryPath(rawPath: string, virtualBaseDir = '/vir
   if (segments.length === 0) return null;
 
   for (const seg of segments) {
-    if (seg === '..' || seg === '.') return null;
+    if (seg === '..' || seg === '.' || /^[A-Za-z]:$/.test(seg)) return null;
   }
 
   const joined = segments.join('/');
@@ -115,11 +121,27 @@ export function sanitizeArchiveEntryPath(rawPath: string, virtualBaseDir = '/vir
   return joined;
 }
 
+export function sanitizeDownloadFilename(rawName: string, fallback = 'project'): string {
+  const cleaned = rawName
+    .replace(/[\x00-\x1f\x7f"/\\:*?<>|]+/g, '_')
+    .replace(/\.\.+/g, '_')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 80);
+  return cleaned || fallback;
+}
+
 export function isIgnoredDirectoryPath(relPath: string, ignoredDirs: string[]): string | null {
+  const normalizedIgnored = new Set(
+    ignoredDirs.map((d) => d.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean)
+  );
+  if (normalizedIgnored.size === 0) return null;
+
   const parts = relPath.split('/');
-  // Check directory segments (all except final filename unless it's a directory entry)
+  // Check directory segments (all except final filename)
   for (let i = 0; i < parts.length - 1; i++) {
-    if (ignoredDirs.includes(parts[i])) {
+    if (normalizedIgnored.has(parts[i])) {
       return parts[i];
     }
   }
@@ -138,22 +160,47 @@ export function isBinaryAsset(filePath: string): boolean {
 
 export function isLikelyBinaryBuffer(buf: Buffer): boolean {
   const sampleLen = Math.min(buf.length, 4096);
+  if (sampleLen === 0) return false;
+
+  let suspiciousControls = 0;
   for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) return true;
+    const byte = buf[i];
+    if (byte === 0) return true;
+    if ((byte < 0x09) || (byte >= 0x0e && byte <= 0x1f)) {
+      suspiciousControls++;
+    }
   }
-  return false;
+  return suspiciousControls / sampleLen > 0.3;
 }
 
 export function detectSecretFile(filePath: string): { isSecret: boolean; reason: string; reasonAr: string } {
-  const base = path.posix.basename(filePath).toLowerCase();
-  if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example' && base !== '.env.sample' && base !== '.env.template')) {
+  const normalized = filePath.toLowerCase();
+  const base = path.posix.basename(normalized);
+  if (
+    base === '.env' ||
+    base === '.envrc' ||
+    (base.startsWith('.env.') && base !== '.env.example' && base !== '.env.sample' && base !== '.env.template')
+  ) {
     return {
       isSecret: true,
       reason: 'Environment file (.env) contains sensitive secrets and was excluded from AI analysis.',
       reasonAr: 'ملف البيئة (.env) يحتوي على بيانات سرية وتم استثناؤه من تحليل الذكاء الاصطناعي لحماية المفاتيح.',
     };
   }
-  if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12') || base.endsWith('.pfx') || base === 'id_rsa' || base === 'id_ed25519') {
+  if (
+    base.endsWith('.pem') ||
+    base.endsWith('.key') ||
+    base.endsWith('.p12') ||
+    base.endsWith('.pfx') ||
+    base.endsWith('.pkcs12') ||
+    base.endsWith('.p8') ||
+    base.endsWith('.jks') ||
+    base.endsWith('.keystore') ||
+    base === 'id_rsa' ||
+    base === 'id_ed25519' ||
+    base === 'id_dsa' ||
+    base === 'id_ecdsa'
+  ) {
     return {
       isSecret: true,
       reason: 'Private key or certificate file was excluded from AI analysis.',
@@ -161,20 +208,38 @@ export function detectSecretFile(filePath: string): { isSecret: boolean; reason:
     };
   }
   if (
-    (base.includes('serviceaccount') || base.includes('firebase-adminsdk') || base === 'credentials.json') &&
-    base.endsWith('.json')
+    ((base.includes('serviceaccount') ||
+      base.includes('firebase-adminsdk') ||
+      base === 'credentials.json' ||
+      base === 'secrets.json' ||
+      base === 'auth.json' ||
+      base === 'token.json') &&
+      base.endsWith('.json')) ||
+    base === 'secrets.yaml' ||
+    base === 'secrets.yml' ||
+    base === 'kubeconfig' ||
+    base.endsWith('.tfstate') ||
+    base === 'terraform.tfvars'
   ) {
     return {
       isSecret: true,
-      reason: 'Service account credentials file was excluded from AI analysis.',
-      reasonAr: 'تم استثناء ملف بيانات اعتماد الخدمة السري من التحليل.',
+      reason: 'Service account or credentials file was excluded from AI analysis.',
+      reasonAr: 'تم استثناء ملف بيانات الاعتماد السري من التحليل.',
     };
   }
-  if (base === '.npmrc' || base === '.netrc' || base === '.pypirc') {
+  if (
+    base === '.npmrc' ||
+    base === '.netrc' ||
+    base === '.pypirc' ||
+    base === '.htpasswd' ||
+    base === '.pgpass' ||
+    base === '.dockercfg' ||
+    normalized.endsWith('.docker/config.json')
+  ) {
     return {
       isSecret: true,
-      reason: 'Package registry auth file was excluded from AI analysis.',
-      reasonAr: 'تم استثناء ملف مصادقة مدير الحزم السري من التحليل.',
+      reason: 'Authentication or registry credentials file was excluded from AI analysis.',
+      reasonAr: 'تم استثناء ملف مصادقة مدير الحزم أو قاعدة البيانات السري من التحليل.',
     };
   }
   return { isSecret: false, reason: '', reasonAr: '' };
@@ -194,8 +259,67 @@ export function verifyWorkspaceToken(expected: string, provided: string | undefi
 
 export function redactInlineSecretsForAI(content: string): string {
   return content
-    .replace(/(sk-[A-Za-z0-9_-]{20,})/g, '[REDACTED_SECRET_KEY]')
-    .replace(/(AIza[0-9A-Za-z_-]{20,})/g, '[REDACTED_API_KEY]')
-    .replace(/(ghp_[A-Za-z0-9]{20,})/g, '[REDACTED_GITHUB_TOKEN]')
-    .replace(/(-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----)/g, '[REDACTED_PRIVATE_KEY]');
+    .replace(/(-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----)/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\b(sk-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_SECRET_KEY]')
+    .replace(/\b(AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_API_KEY]')
+    .replace(/\b(GOCSPX-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED_OAUTH_SECRET]')
+    .replace(/\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_GITHUB_TOKEN]')
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, '[REDACTED_AWS_KEY]')
+    .replace(/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[REDACTED_SLACK_TOKEN]')
+    .replace(/\b(whsec_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_JWT]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[REDACTED_BEARER_TOKEN]')
+    .replace(/((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis):\/\/[^:\s'"`]+:)([^@\s'"`]+)(@)/gi, '$1[REDACTED_PASSWORD]$3')
+    .replace(
+      /\b([A-Z0-9_]*(?:PASSWORD|SECRET|API_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|ACCESS_TOKEN)\b\s*[:=]\s*['"]?)([A-Za-z0-9_/+=-]{16,})(['"]?)/g,
+      '$1[REDACTED_CREDENTIAL]$3'
+    );
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+const rateBuckets = new Map<string, RateBucket>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets.entries()) {
+    if (bucket.resetAt <= now) {
+      rateBuckets.delete(key);
+    }
+  }
+}, 60 * 1000).unref();
+
+export function createRateLimiter(options: { windowMs: number; maxRequests: number; keyPrefix: string }) {
+  const { windowMs, maxRequests, keyPrefix } = options;
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+
+    let bucket = rateBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      rateBuckets.set(key, bucket);
+    }
+
+    bucket.count += 1;
+    const remaining = Math.max(0, maxRequests - bucket.count);
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+    if (bucket.count > maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSec} seconds and try again.`,
+      });
+      return;
+    }
+
+    next();
+  };
 }

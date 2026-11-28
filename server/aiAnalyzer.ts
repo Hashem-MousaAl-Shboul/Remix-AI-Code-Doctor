@@ -9,12 +9,27 @@ import type {
   ProjectFile,
   Severity,
 } from '../src/types/project.ts';
-import type { ProjectSession } from './sessionStore.ts';
 import { redactInlineSecretsForAI } from './security.ts';
+import type { ProjectSession } from './sessionStore.ts';
+
+export function getConfiguredGeminiApiKey(): string | null {
+  const candidates = [process.env.GEMINI_API_KEY, process.env.GOOGLE_GENAI_API_KEY];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (trimmed && trimmed !== 'MY_GEMINI_API_KEY' && trimmed !== 'MY_GOOGLE_GENAI_API_KEY') {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+export function isGeminiApiConfigured(): boolean {
+  return getConfiguredGeminiApiKey() !== null;
+}
 
 function getGeminiClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+  const key = getConfiguredGeminiApiKey();
+  if (!key) {
     return null;
   }
   return new GoogleGenAI({
@@ -43,7 +58,13 @@ async function withRetry<T>(
       lastErr = err;
       const msg = String(err?.message ?? '');
       const status = err?.status ?? err?.code;
-      const isTransient = status === 429 || status === 503 || /429|503|RESOURCE_EXHAUSTED|UNAVAILABLE/i.test(msg);
+      const isTransient =
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        /429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
       if (!isTransient || attempt === maxRetries) {
         throw err;
       }
@@ -53,14 +74,39 @@ async function withRetry<T>(
   throw lastErr;
 }
 
-function formatNumberedContent(content: string, maxLines = 450): string {
+function safeParseJsonResponse<T>(rawText: string | undefined, fallback: T): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return fallback;
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(stripped) as T;
+}
+
+function formatNumberedContent(content: string, maxLines = 450, maxTotalChars = 24000): string {
   const lines = content.split(/\r?\n/);
   const sliced = lines.slice(0, maxLines);
-  const numbered = sliced.map((l, idx) => `${idx + 1}: ${redactInlineSecretsForAI(l)}`).join('\n');
-  if (lines.length > maxLines) {
-    return `${numbered}\n... [truncated ${lines.length - maxLines} remaining lines]`;
+  const out: string[] = [];
+  let totalChars = 0;
+
+  for (let idx = 0; idx < sliced.length; idx++) {
+    const rawLine = sliced[idx];
+    const safeLine = redactInlineSecretsForAI(rawLine);
+    const clippedLine = safeLine.length > 500 ? `${safeLine.slice(0, 500)} ... [line truncated]` : safeLine;
+    const formatted = `${idx + 1}: ${clippedLine}`;
+    if (totalChars + formatted.length > maxTotalChars) {
+      out.push(`... [truncated remaining lines due to size budget]`);
+      return out.join('\n');
+    }
+    out.push(formatted);
+    totalChars += formatted.length + 1;
   }
-  return numbered;
+
+  if (lines.length > maxLines) {
+    out.push(`... [truncated ${lines.length - maxLines} remaining lines]`);
+  }
+  return out.join('\n');
 }
 
 function prioritizeProjectFiles(session: ProjectSession, maxTotalChars = 85000): ProjectFile[] {
@@ -68,6 +114,13 @@ function prioritizeProjectFiles(session: ProjectSession, maxTotalChars = 85000):
   const scoreFile = (f: ProjectFile): number => {
     let score = 0;
     const p = f.path.toLowerCase();
+    const base = f.name.toLowerCase();
+    if (base === 'package-lock.json' || base === 'yarn.lock' || base === 'pnpm-lock.yaml' || base === 'bun.lock') {
+      return -200;
+    }
+    if (p.endsWith('.min.js') || p.endsWith('.min.css')) {
+      return -150;
+    }
     if (p === 'package.json' || p === 'tsconfig.json' || p === 'pubspec.yaml' || p === 'requirements.txt') score += 100;
     if (/(auth|login|oauth|supabase|firebase|db|database|prisma|drizzle|api|route|server|app|main|index|config|middleware|hook)/.test(p)) {
       score += 50;
@@ -82,7 +135,8 @@ function prioritizeProjectFiles(session: ProjectSession, maxTotalChars = 85000):
   let charBudget = 0;
 
   for (const f of sorted) {
-    const formattedLen = Math.min(f.content.length, 18000) + 200;
+    if (scoreFile(f) <= -150) continue;
+    const formattedLen = Math.min(f.content.length, 24000) + 200;
     if (charBudget + formattedLen > maxTotalChars && selected.length >= 4) continue;
     selected.push(f);
     charBudget += formattedLen;
@@ -113,6 +167,20 @@ const VALID_CATEGORIES = new Set<IssueCategory>([
 
 const VALID_SEVERITIES = new Set<Severity>(['critical', 'high', 'medium', 'low', 'info']);
 
+function lineMatchesSnippet(rawLineText: string, cleanSnippet: string): boolean {
+  const trimmedRaw = rawLineText.trim();
+  const trimmedRedacted = redactInlineSecretsForAI(rawLineText).trim();
+  if (!trimmedRaw || !cleanSnippet) return false;
+  return (
+    trimmedRaw === cleanSnippet ||
+    trimmedRaw.includes(cleanSnippet) ||
+    cleanSnippet.includes(trimmedRaw) ||
+    trimmedRedacted === cleanSnippet ||
+    trimmedRedacted.includes(cleanSnippet) ||
+    cleanSnippet.includes(trimmedRedacted)
+  );
+}
+
 function verifyLineAndSnippet(
   file: ProjectFile,
   reportedLine: number,
@@ -123,16 +191,12 @@ function verifyLineAndSnippet(
 
   const cleanSnippet = (reportedSnippet ?? '').trim();
   const clampedLine = Math.max(1, Math.min(lines.length, Math.round(reportedLine || 1)));
-  const exactLineText = (lines[clampedLine - 1] ?? '').trim();
 
-  if (
-    cleanSnippet &&
-    (exactLineText === cleanSnippet ||
-      exactLineText.includes(cleanSnippet) ||
-      cleanSnippet.includes(exactLineText)) &&
-    exactLineText.length > 0
-  ) {
-    return { verifiedLine: clampedLine, verifiedSnippet: lines[clampedLine - 1].trimEnd() };
+  if (lineMatchesSnippet(lines[clampedLine - 1] ?? '', cleanSnippet)) {
+    return {
+      verifiedLine: clampedLine,
+      verifiedSnippet: redactInlineSecretsForAI(lines[clampedLine - 1]).trimEnd(),
+    };
   }
 
   if (cleanSnippet && cleanSnippet.length >= 4) {
@@ -141,25 +205,39 @@ function verifyLineAndSnippet(
       for (let offset = 1; offset <= 12; offset++) {
         for (const candidate of [clampedLine - offset, clampedLine + offset]) {
           if (candidate >= 1 && candidate <= lines.length) {
-            const candidateText = lines[candidate - 1].trim();
-            if (candidateText.includes(firstSnippetLine) || firstSnippetLine.includes(candidateText)) {
-              if (candidateText.length > 0) {
-                return { verifiedLine: candidate, verifiedSnippet: lines[candidate - 1].trimEnd() };
-              }
+            if (lineMatchesSnippet(lines[candidate - 1], firstSnippetLine)) {
+              return {
+                verifiedLine: candidate,
+                verifiedSnippet: redactInlineSecretsForAI(lines[candidate - 1]).trimEnd(),
+              };
             }
           }
         }
       }
       for (let idx = 0; idx < lines.length; idx++) {
-        const lineText = lines[idx].trim();
-        if (lineText.length >= 4 && (lineText === firstSnippetLine || lineText.includes(firstSnippetLine))) {
-          return { verifiedLine: idx + 1, verifiedSnippet: lines[idx].trimEnd() };
+        if (lines[idx].trim().length >= 4 && lineMatchesSnippet(lines[idx], firstSnippetLine)) {
+          return {
+            verifiedLine: idx + 1,
+            verifiedSnippet: redactInlineSecretsForAI(lines[idx]).trimEnd(),
+          };
         }
       }
     }
   }
 
   return null;
+}
+
+function formatGeminiErrorMessage(err: any): string {
+  const msg = String(err?.message ?? 'Gemini API request failed');
+  const status = err?.status ?? err?.code;
+  if (status === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)) {
+    return 'Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.';
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
+    return 'Gemini API quota or rate limit was reached. Please wait a moment and retry, or check your API key tier in Settings > Secrets.';
+  }
+  return msg;
 }
 
 export async function runAiDeepAnalysis(
@@ -227,6 +305,8 @@ Numbered Source Files:
 ${filesBundle}`;
 
   const primaryModel = session.settings.model || 'gemini-4-hydrogen';
+  const thinkingLevel = session.settings.depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
+
   try {
     const response = await withRetry(
       (modelName) =>
@@ -236,71 +316,71 @@ ${filesBundle}`;
           config: {
             systemInstruction,
             thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
+              thinkingLevel,
             },
             responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              issues: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    titleAr: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    severity: { type: Type.STRING },
-                    confidence: { type: Type.STRING },
-                    filePath: { type: Type.STRING },
-                    line: { type: Type.INTEGER },
-                    symbolName: { type: Type.STRING },
-                    codeSnippet: { type: Type.STRING },
-                    cause: { type: Type.STRING },
-                    causeAr: { type: Type.STRING },
-                    impact: { type: Type.STRING },
-                    impactAr: { type: Type.STRING },
-                    suggestedFix: { type: Type.STRING },
-                    suggestedFixAr: { type: Type.STRING },
-                    relatedFiles: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                issues: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      titleAr: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                      severity: { type: Type.STRING },
+                      confidence: { type: Type.STRING },
+                      filePath: { type: Type.STRING },
+                      line: { type: Type.INTEGER },
+                      symbolName: { type: Type.STRING },
+                      codeSnippet: { type: Type.STRING },
+                      cause: { type: Type.STRING },
+                      causeAr: { type: Type.STRING },
+                      impact: { type: Type.STRING },
+                      impactAr: { type: Type.STRING },
+                      suggestedFix: { type: Type.STRING },
+                      suggestedFixAr: { type: Type.STRING },
+                      relatedFiles: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
                     },
+                    required: [
+                      'title',
+                      'titleAr',
+                      'category',
+                      'severity',
+                      'confidence',
+                      'filePath',
+                      'line',
+                      'codeSnippet',
+                      'cause',
+                      'causeAr',
+                      'impact',
+                      'impactAr',
+                      'suggestedFix',
+                      'suggestedFixAr',
+                    ],
                   },
-                  required: [
-                    'title',
-                    'titleAr',
-                    'category',
-                    'severity',
-                    'confidence',
-                    'filePath',
-                    'line',
-                    'codeSnippet',
-                    'cause',
-                    'causeAr',
-                    'impact',
-                    'impactAr',
-                    'suggestedFix',
-                    'suggestedFixAr',
-                  ],
                 },
               },
+              required: ['issues'],
             },
-            required: ['issues'],
           },
-        },
-      }),
+        }),
       primaryModel
     );
 
-    const rawText = (response.text ?? '{"issues":[]}').trim();
-    const parsed = JSON.parse(rawText) as { issues?: any[] };
+    const parsed = safeParseJsonResponse<{ issues?: any[] }>(response.text, { issues: [] });
     const rawIssues = Array.isArray(parsed.issues) ? parsed.issues : [];
 
     const verifiedIssues: CodeIssue[] = [];
     const existingKeys = new Set(existingStaticIssues.map((i) => `${i.filePath}:${i.line}`));
 
     for (const item of rawIssues) {
+      if (!item || typeof item.filePath !== 'string') continue;
       const targetFile = session.workingFiles.get(item.filePath);
       if (!targetFile) continue;
 
@@ -344,13 +424,24 @@ ${filesBundle}`;
 
     return { issues: verifiedIssues, aiAvailable: true };
   } catch (err: any) {
-    const msg = String(err?.message ?? 'Gemini API analysis failed');
     return {
       issues: [],
       aiAvailable: true,
-      aiWarning: `AI deep analysis encountered an error: ${msg}`,
+      aiWarning: `AI deep analysis encountered an error: ${formatGeminiErrorMessage(err)}`,
     };
   }
+}
+
+function stripAccidentalLineNumbers(code: string): string {
+  const lines = code.split(/\r?\n/);
+  if (lines.length < 3) return code;
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 0) return code;
+  const numberedCount = nonEmpty.filter((l) => /^\d+:\s?/.test(l)).length;
+  if (numberedCount === nonEmpty.length) {
+    return lines.map((l) => l.replace(/^\d+:\s?/, '')).join('\n');
+  }
+  return code;
 }
 
 export async function generateAiFix(
@@ -385,7 +476,7 @@ export async function generateAiFix(
     .slice(0, 4)
     .map((p) => {
       const rf = session.workingFiles.get(p)!;
-      return `=== RELATED FILE: ${rf.path} ===\n${formatNumberedContent(rf.content, 200)}`;
+      return `=== RELATED FILE: ${rf.path} ===\n${formatNumberedContent(rf.content, 200, 10000)}`;
     })
     .join('\n\n');
 
@@ -407,47 +498,69 @@ ${issuesDesc}
 
 ${relatedContext ? `Related Connected Files for Context:\n${relatedContext}\n\n` : ''}
 Original Complete File Content (with line numbers for reference only—do NOT include line numbers in proposedContent):
-${formatNumberedContent(file.content, 1200)}`;
+${formatNumberedContent(file.content, 1200, 40000)}`;
 
   const primaryModel = session.settings.model || 'gemini-4-hydrogen';
-  const response = await withRetry(
-    (modelName) =>
-      ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              proposedContent: { type: Type.STRING },
-              explanation: { type: Type.STRING },
-              explanationAr: { type: Type.STRING },
-              changedSummary: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              changedSummaryAr: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-            },
-            required: ['proposedContent', 'explanation', 'explanationAr', 'changedSummary', 'changedSummaryAr'],
-          },
-        },
-      }),
-    primaryModel
-  );
+  const thinkingLevel = session.settings.depth === 'deep' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
 
-  const parsed = JSON.parse((response.text ?? '{}').trim());
+  let response;
+  try {
+    response = await withRetry(
+      (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                proposedContent: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                explanationAr: { type: Type.STRING },
+                changedSummary: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                changedSummaryAr: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ['proposedContent', 'explanation', 'explanationAr', 'changedSummary', 'changedSummaryAr'],
+            },
+          },
+        }),
+      primaryModel
+    );
+  } catch (err: any) {
+    throw new Error(formatGeminiErrorMessage(err));
+  }
+
+  const parsed = safeParseJsonResponse<{
+    proposedContent?: unknown;
+    explanation?: unknown;
+    explanationAr?: unknown;
+    changedSummary?: unknown;
+    changedSummaryAr?: unknown;
+  }>(response.text, {});
+
   if (!parsed.proposedContent || typeof parsed.proposedContent !== 'string') {
     throw new Error('AI did not return valid replacement file content.');
   }
 
+  const cleanedProposed = stripAccidentalLineNumbers(parsed.proposedContent);
+  if (/\/\/\s*\.\.\.\s*(?:rest of|unchanged|existing)\s+code/i.test(cleanedProposed)) {
+    throw new Error('AI returned a truncated placeholder patch instead of the full file content. Please try again.');
+  }
+  if (cleanedProposed.trim() === file.content.trim()) {
+    throw new Error('AI proposed no code changes for the selected issue(s).');
+  }
+
   return {
-    proposedContent: parsed.proposedContent,
+    proposedContent: cleanedProposed,
     explanation: String(parsed.explanation || 'Applied targeted fix for the reported issue.'),
     explanationAr: String(parsed.explanationAr || parsed.explanation || 'تم إنشاء تعديل مستهدف لإصلاح المشكلة المحددة.'),
     changedSummary: Array.isArray(parsed.changedSummary) ? parsed.changedSummary.map(String) : [],
@@ -467,9 +580,11 @@ export async function chatWithAiAssistant(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
+  const boundedMessage = userMessage.slice(0, 4000);
   const allPaths = Array.from(session.workingFiles.keys());
+  const lowerMsg = boundedMessage.toLowerCase();
   const mentionedPaths = allPaths.filter(
-    (p) => userMessage.toLowerCase().includes(p.toLowerCase()) || userMessage.toLowerCase().includes(path.posix.basename(p).toLowerCase())
+    (p) => lowerMsg.includes(p.toLowerCase()) || lowerMsg.includes(path.posix.basename(p).toLowerCase())
   );
 
   const contextFilesSet = new Set<string>();
@@ -486,7 +601,7 @@ export async function chatWithAiAssistant(
     .slice(0, 8)
     .map((p) => {
       const f = session.workingFiles.get(p)!;
-      return `=== ${f.path} ===\n${formatNumberedContent(f.content, 250)}`;
+      return `=== ${f.path} ===\n${formatNumberedContent(f.content, 250, 12000)}`;
     })
     .join('\n\n');
 
@@ -506,7 +621,7 @@ Respond in ${lang === 'ar' ? 'Arabic (العربية) with accurate technical te
 
   const recentHistory = history
     .slice(-6)
-    .map((m) => `${m.role === 'user' ? 'Developer' : 'AI Code Doctor'}: ${m.content}`)
+    .map((m) => `${m.role === 'user' ? 'Developer' : 'AI Code Doctor'}: ${String(m.content || '').slice(0, 1500)}`)
     .join('\n');
 
   const prompt = `Project: ${session.name}
@@ -524,21 +639,26 @@ ${filesText}
 Recent Conversation:
 ${recentHistory || 'None'}
 
-Developer Question: ${userMessage}`;
+Developer Question: ${boundedMessage}`;
 
   const primaryModel = session.settings.model || 'gemini-4-hydrogen';
-  const response = await withRetry(
-    (modelName) =>
-      ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      }),
-    primaryModel
-  );
+  let response;
+  try {
+    response = await withRetry(
+      (modelName) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: prompt,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+      primaryModel
+    );
+  } catch (err: any) {
+    throw new Error(formatGeminiErrorMessage(err));
+  }
 
   const reply = response.text ?? '';
   const referencedFiles = allPaths.filter((p) => reply.includes(p));

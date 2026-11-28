@@ -23,7 +23,8 @@ export function getRealSampleProjectFiles(): { originalname: string; buffer: Buf
     },
     {
       path: '.env.local',
-      content: 'SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.sample\nGEMINI_API_KEY=AIzaSySampleSecretDoNotAnalyze\n',
+      content:
+        'SUPABASE_SERVICE_ROLE_KEY=sample-service-role-placeholder\nGEMINI_API_KEY=sample-gemini-key-placeholder\n',
     },
     {
       path: 'src/services/supabase.ts',

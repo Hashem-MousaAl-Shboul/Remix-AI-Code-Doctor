@@ -38,6 +38,9 @@ export function validateWebsiteUrl(rawUrl: string): string {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Only http:// and https:// website URLs are allowed.');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Embedded credentials in website URLs are not allowed.');
+  }
   return parsed.toString().replace(/\/$/, '');
 }
 
@@ -55,14 +58,15 @@ function sanitizePackageId(raw: string | undefined): string {
   const cleaned = (raw || 'com.aicodedoctor.app')
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9.]/g, '');
+    .replace(/[^a-z0-9._]/g, '');
   const parts = cleaned.split('.').filter(Boolean);
   if (parts.length < 2) {
     return 'com.aicodedoctor.app';
   }
   return parts
     .map((p) => (/^[a-z]/.test(p) ? p : `app${p}`))
-    .join('.');
+    .join('.')
+    .slice(0, 128);
 }
 
 function sanitizeVersion(raw: string | undefined): string {
@@ -191,6 +195,13 @@ export function generateExpoBundle(options: ExpoPackageOptions): GeneratedExpoBu
     },
   };
 
+  const tsconfigJson = {
+    extends: 'expo/tsconfig.base',
+    compilerOptions: {
+      strict: true,
+    },
+  };
+
   const appTsx = `import Constants from 'expo-constants';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
@@ -200,11 +211,11 @@ import {
   Linking,
   Platform,
   Pressable,
-  SafeAreaView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView, type WebViewNavigation } from 'react-native-webview';
 
 const SITE_URL =
@@ -239,13 +250,16 @@ export default function App() {
   }, [canGoBack]);
 
   const handleShouldStartLoad = (request: WebViewNavigation): boolean => {
+    if (request.url === 'about:blank') {
+      return true;
+    }
     try {
       const target = new URL(request.url);
       if (target.protocol !== 'https:' && target.protocol !== 'http:') {
         return false;
       }
       if (ALLOWED_HOST && target.host !== ALLOWED_HOST) {
-        void Linking.openURL(request.url);
+        Linking.openURL(request.url).catch(() => {});
         return false;
       }
       return true;
@@ -256,62 +270,66 @@ export default function App() {
 
   if (Platform.OS === 'web') {
     return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar style="light" backgroundColor="#0B0F17" />
-        {React.createElement('iframe', {
-          src: SITE_URL,
-          title: ${JSON.stringify(config.appName)},
-          style: { width: '100%', height: '100%', border: 'none', flex: 1 },
-          allow: 'clipboard-read; clipboard-write; fullscreen',
-        })}
-      </SafeAreaView>
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.container}>
+          <StatusBar style="light" backgroundColor="#0B0F17" />
+          {React.createElement('iframe', {
+            src: SITE_URL,
+            title: ${JSON.stringify(config.appName)},
+            style: { width: '100%', height: '100%', border: 'none', flex: 1 },
+            allow: 'clipboard-read; clipboard-write; fullscreen',
+          })}
+        </SafeAreaView>
+      </SafeAreaProvider>
     );
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar style="light" backgroundColor="#0B0F17" />
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.container}>
+        <StatusBar style="light" backgroundColor="#0B0F17" />
 
-      {loadError ? (
-        <View style={styles.centerBox}>
-          <Text style={styles.errorTitle}>Unable to load website</Text>
-          <Text style={styles.errorText}>{loadError}</Text>
-          <Pressable
-            style={styles.retryButton}
-            onPress={() => {
-              setLoadError(null);
-              setIsLoading(true);
-              webViewRef.current?.reload();
+        {loadError ? (
+          <View style={styles.centerBox}>
+            <Text style={styles.errorTitle}>Unable to load website</Text>
+            <Text style={styles.errorText}>{loadError}</Text>
+            <Pressable
+              style={styles.retryButton}
+              onPress={() => {
+                setLoadError(null);
+                setIsLoading(true);
+                webViewRef.current?.reload();
+              }}
+            >
+              <Text style={styles.retryLabel}>Retry</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <WebView
+            ref={webViewRef}
+            source={{ uri: SITE_URL }}
+            style={styles.webview}
+            javaScriptEnabled
+            domStorageEnabled
+            allowsBackForwardNavigationGestures
+            onNavigationStateChange={(navState) => setCanGoBack(navState.canGoBack)}
+            onLoadStart={() => setIsLoading(true)}
+            onLoadEnd={() => setIsLoading(false)}
+            onError={(e) => {
+              setIsLoading(false);
+              setLoadError(e.nativeEvent.description || 'Connection error');
             }}
-          >
-            <Text style={styles.retryLabel}>Retry</Text>
-          </Pressable>
-        </View>
-      ) : (
-        <WebView
-          ref={webViewRef}
-          source={{ uri: SITE_URL }}
-          style={styles.webview}
-          javaScriptEnabled
-          domStorageEnabled
-          allowsBackForwardNavigationGestures
-          onNavigationStateChange={(navState) => setCanGoBack(navState.canGoBack)}
-          onLoadStart={() => setIsLoading(true)}
-          onLoadEnd={() => setIsLoading(false)}
-          onError={(e) => {
-            setIsLoading(false);
-            setLoadError(e.nativeEvent.description || 'Connection error');
-          }}
-          onShouldStartLoadWithRequest={handleShouldStartLoad}
-        />
-      )}
+            onShouldStartLoadWithRequest={handleShouldStartLoad}
+          />
+        )}
 
-      {isLoading && !loadError && (
-        <View pointerEvents="none" style={styles.loaderOverlay}>
-          <ActivityIndicator size="large" color="#3B82F6" />
-        </View>
-      )}
-    </SafeAreaView>
+        {isLoading && !loadError && (
+          <View pointerEvents="none" style={styles.loaderOverlay}>
+            <ActivityIndicator size="large" color="#3B82F6" />
+          </View>
+        )}
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 
@@ -387,7 +405,8 @@ When EAS completes, it prints a direct **Install / Download URL** and QR code fo
 ## Included Configuration Files
 - \`eas.json\`: EAS Build profiles (\`development\`, \`preview\` APK, \`production\` AAB) with \`EXPO_PUBLIC_SITE_URL\`.
 - \`app.json\` & \`expo.json\`: Expo configuration (\`name\`, \`slug\`, \`android.package\`, \`ios.bundleIdentifier\`, \`extra.siteUrl\`).
-- \`App.tsx\`: Safe WebView wrapper with origin enforcement, error recovery, and Android back navigation.
+- \`tsconfig.json\`: Strict TypeScript configuration extending \`expo/tsconfig.base\`.
+- \`App.tsx\`: Safe WebView wrapper with origin enforcement, safe-area support, error recovery, and Android back navigation.
 `;
 
   const easStr = JSON.stringify(easConfig, null, 2) + '\n';
@@ -400,6 +419,7 @@ When EAS completes, it prints a direct **Install / Download URL** and QR code fo
       'expo.json': expoStr,
       'app.json': expoStr,
       'package.json': JSON.stringify(packageJson, null, 2) + '\n',
+      'tsconfig.json': JSON.stringify(tsconfigJson, null, 2) + '\n',
       'App.tsx': appTsx,
       'README.md': readmeMd,
     },

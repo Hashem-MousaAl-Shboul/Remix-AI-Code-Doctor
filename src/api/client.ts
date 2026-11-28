@@ -1,4 +1,10 @@
-import type { AnalysisSettings, ChatMessage, PatchRecord, ProjectSummary } from '../types/project';
+import type {
+  AnalysisSettings,
+  ChatMessage,
+  PatchRecord,
+  ProjectSummary,
+  SavedProjectSummary,
+} from '../types/project';
 
 async function handleJsonResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -14,9 +20,10 @@ async function handleJsonResponse<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function uploadZipProject(file: File): Promise<ProjectSummary> {
+export async function uploadZipProject(file: File, autoSave = true): Promise<ProjectSummary> {
   const form = new FormData();
   form.append('archive', file);
+  form.append('autoSave', String(autoSave));
   const res = await fetch('/api/projects/upload-zip', {
     method: 'POST',
     body: form,
@@ -27,7 +34,8 @@ export async function uploadZipProject(file: File): Promise<ProjectSummary> {
 export async function uploadIndividualFiles(
   files: File[],
   paths?: string[],
-  projectName?: string
+  projectName?: string,
+  autoSave = true
 ): Promise<ProjectSummary> {
   const form = new FormData();
   for (const f of files) {
@@ -39,6 +47,7 @@ export async function uploadIndividualFiles(
   if (projectName) {
     form.append('projectName', projectName);
   }
+  form.append('autoSave', String(autoSave));
   const res = await fetch('/api/projects/upload-files', {
     method: 'POST',
     body: form,
@@ -188,8 +197,29 @@ export async function sendAssistantMessage(
   return handleJsonResponse<{ reply: string; referencedFiles: string[] }>(res);
 }
 
-export function getDownloadFixedZipUrl(id: string, token: string): string {
-  return `/api/projects/${encodeURIComponent(id)}/download?token=${encodeURIComponent(token)}`;
+export async function downloadFixedZip(id: string, token: string, projectName: string): Promise<void> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/download`, {
+    headers: { 'x-workspace-token': token },
+  });
+  if (!res.ok) {
+    let errMsg = `Download failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(errMsg);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${projectName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'project'}-fixed.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export interface ExpoBundleRequest {
@@ -235,11 +265,11 @@ export async function analyzeExpoBundle(payload: ExpoBundleRequest): Promise<Pro
   return handleJsonResponse<ProjectSummary>(res);
 }
 
-export async function importProjectByUrl(url: string): Promise<ProjectSummary> {
+export async function importProjectByUrl(url: string, autoSave = true): Promise<ProjectSummary> {
   const res = await fetch('/api/projects/import-url', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, autoSave }),
   });
   return handleJsonResponse<ProjectSummary>(res);
 }
@@ -289,6 +319,149 @@ export async function rollbackAllPatchesRequest(
   });
   return handleJsonResponse<{ rolledCount: number; summary: ProjectSummary }>(res);
 }
+
+export async function fetchSavedProjects(): Promise<SavedProjectSummary[]> {
+  const res = await fetch('/api/projects/saved');
+  const data = await handleJsonResponse<{ projects: SavedProjectSummary[] }>(res);
+  return Array.isArray(data.projects) ? data.projects : [];
+}
+
+export async function saveProjectToLibraryRequest(
+  id: string,
+  token: string
+): Promise<{ savedProject: SavedProjectSummary; summary: ProjectSummary }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/save`, {
+    method: 'POST',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<{ savedProject: SavedProjectSummary; summary: ProjectSummary }>(res);
+}
+
+export async function openSavedProjectRequest(savedId: string): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/saved/${encodeURIComponent(savedId)}/open`, {
+    method: 'POST',
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function downloadSavedProjectZip(savedId: string, projectName: string): Promise<void> {
+  const res = await fetch(`/api/projects/saved/${encodeURIComponent(savedId)}/download`);
+  if (!res.ok) {
+    let errMsg = `Download failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(errMsg);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${projectName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'saved-project'}-saved.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function deleteSavedProjectRequest(savedId: string): Promise<void> {
+  const res = await fetch(`/api/projects/saved/${encodeURIComponent(savedId)}`, {
+    method: 'DELETE',
+  });
+  await handleJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function deleteAllSavedProjectsRequest(): Promise<number> {
+  const res = await fetch('/api/projects/saved', {
+    method: 'DELETE',
+  });
+  const data = await handleJsonResponse<{ deletedCount: number }>(res);
+  return data.deletedCount ?? 0;
+}
+
+export async function deleteWorkspaceSessionRequest(
+  id: string,
+  token: string,
+  deleteSaved = false
+): Promise<void> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(id)}${deleteSaved ? '?deleteSaved=true' : ''}`,
+    {
+      method: 'DELETE',
+      headers: { 'x-workspace-token': token },
+    }
+  );
+  await handleJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function clearAuditLogRequest(id: string, token: string): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/audit`, {
+    method: 'DELETE',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function deleteIssueRequest(id: string, token: string, issueId: string): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/issues/${encodeURIComponent(issueId)}`, {
+    method: 'DELETE',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function clearIssuesRequest(
+  id: string,
+  token: string,
+  scope: 'resolved' | 'all' = 'resolved'
+): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/issues?scope=${scope}`, {
+    method: 'DELETE',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function deletePatchRequest(id: string, token: string, patchId: string): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/patches/${encodeURIComponent(patchId)}`, {
+    method: 'DELETE',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function clearPatchesRequest(
+  id: string,
+  token: string,
+  scope: 'inactive' | 'all' = 'inactive'
+): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/patches?scope=${scope}`, {
+    method: 'DELETE',
+    headers: { 'x-workspace-token': token },
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+export async function deleteWorkspaceFileRequest(
+  id: string,
+  token: string,
+  filePath: string
+): Promise<ProjectSummary> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(id)}/files`, {
+    method: 'DELETE',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-workspace-token': token,
+    },
+    body: JSON.stringify({ filePath }),
+  });
+  return handleJsonResponse<ProjectSummary>(res);
+}
+
+
 
 
 
